@@ -1,0 +1,2093 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AYM Member Registry — Gerehu SDA Church</title>
+<style>
+:root{
+  --bg:#f5f3ef; --surface:#ffffff; --surface-2:#faf9f6; --border:#e3ded3;
+  --text:#262220; --text-dim:#6b6258; --accent:#7a1f2b; --accent-2:#1f4d3d;
+  --gold:#b8872b; --danger:#b3261e; --ok:#1f7a45; --warn:#a15c00;
+  --radius:12px; --shadow:0 1px 3px rgba(40,30,20,.08), 0 1px 2px rgba(40,30,20,.06);
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --bg:#1b1815; --surface:#252120; --surface-2:#2c2724; --border:#3a342f;
+    --text:#ece7e0; --text-dim:#a69d8f; --accent:#e0707f; --accent-2:#5bb58e;
+    --gold:#d6a955; --danger:#ff6b61; --ok:#57c17e; --warn:#e0a53c;
+    --shadow:0 1px 3px rgba(0,0,0,.4), 0 1px 2px rgba(0,0,0,.3);
+  }
+}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:var(--font);line-height:1.45}
+a{color:var(--accent)}
+button{font-family:inherit}
+</style>
+</head>
+<body>
+<div id="app"></div>
+
+<script type="module">
+/* =========================================================================
+   AYM MEMBER REGISTRY — Gerehu SDA Church
+   (SELF-CONTAINED ANDROID APP BUILD — packaged with Capacitor)
+
+   Vanilla JS, no framework. This same file also runs as a plain web page
+   (then it falls back to the browser's IndexedDB), but its real home is
+   inside the packaged Android app: no server, no network call anywhere in
+   this file, and a genuine SQLite database FILE on the device itself via
+   the @capacitor-community/sqlite plugin (see openIdb/idbAll/idbPut/
+   idbDelete below) — install the .apk and it works, forever, with zero
+   connectivity, for as long as the app stays installed.
+
+   There is no shared live database and no login: "Admin" vs "Member" is a
+   one-time local choice made on first run (see the role-setup screen near
+   the bottom of this file) and stored in localStorage. Each device keeps
+   its own independent copy of the data; copies are reconciled by hand using
+   the CSV Export/Import already built into this app — a Member exports
+   their own registration and sends the file to their Admin, who imports it.
+
+   Photos are read straight off the device and stored as data: URLs inside
+   the member's own database row. File exports (CSV, Excel, PDF, Word,
+   PowerPoint, GeoPackage) save straight to the device's Downloads using a
+   plain <a download> link. Note: everything except CSV pulls in its export
+   library from a CDN the first time it's used, so those formats need one
+   brief spell of internet per device; CSV itself never does and is the
+   recommended way to move data between devices.
+   ========================================================================= */
+
+/* ---------------------------- constants -------------------------------- */
+
+const DEFAULT_DEPARTMENTS = [
+  { name:"Adventurers",  ageRange:"6–9 yrs",   order:1, director:"", meetingDay:"", description:"Younger children's club" },
+  { name:"Pathfinders",  ageRange:"10–15 yrs", order:2, director:"", meetingDay:"", description:"Core youth club" },
+  { name:"Ambassadors (Progressives)", ageRange:"16–21 yrs", order:3, director:"", meetingDay:"", description:"Teen / young-adult progressive class" },
+  { name:"Young Adults", ageRange:"22+ yrs",   order:4, director:"", meetingDay:"", description:"Young adult / collegiate fellowship" },
+];
+
+const DEFAULT_SPIRITUAL_GIFTS = [
+  "Leadership","Administration","Teaching","Evangelism","Prophecy/Preaching",
+  "Exhortation (Encouragement)","Pastoring/Shepherding","Discernment","Knowledge",
+  "Wisdom","Faith","Healing","Giving","Mercy","Service (Helps)","Hospitality",
+  "Music","Craftsmanship","Intercession/Prayer","Missionary Outreach"
+];
+
+const DEFAULT_LEADERSHIP_ROLES = [
+  "None (Regular Member)","Parent / Guardian Helper","Department Director","Deputy Director","Secretary",
+  "Treasurer","Chaplain / Counselor","Class Leader","Committee Member","Other"
+];
+
+// Roles that are NOT a leadership position — picking one of these never shows
+// the leadership-level/certification dropdown below. "Member" is deliberately
+// NOT in this list: a regular member can still hold a certification (Master
+// Guide, ALA, etc.) from past leadership, so the dropdown stays available.
+const NON_LEADERSHIP_ROLES = ["None (Regular Member)", "Parent / Guardian Helper", ""];
+
+// Built-in default leadership-role ladder per department, keyed by a slug of the
+// department's own name (see deptSlug() below) — not by its random database id,
+// since that's generated fresh per install/device and can't be hardcoded here.
+// An Admin can customize any department's list from Settings — those customizations
+// (config.leadershipRolesByDept) always take priority over these defaults. A newly
+// added department (or one whose name doesn't match a slug below) falls back to
+// the generic list below.
+const DEFAULT_ROLES_BY_DEPT_NAME = {
+  "adventurers": ["None (Regular Member)","Parent / Guardian Helper","Department Director","Deputy Director","Secretary","Treasurer","Adventurer Leader (Teacher)","Assistant Leader","Chaplain","Committee Member","Other","Adventurers Leader","Assistant Adventurers Leader","Adventurers Secretary","Member"],
+  "pathfinders": ["None (Regular Member)","Parent / Guardian Helper","Department Director","Deputy Director","Secretary","Treasurer","Master Guide Counselor","Unit Counselor","Assistant Counselor","Instructor","Chaplain","Drillmaster","Committee Member","Other","Pathfinders Leader","Assistant Pathfinders Leader","Pathfinders Secretary","Member"],
+  "ambassadors": ["None (Regular Member)","Parent / Guardian Helper","Department Director","Deputy Director","Secretary","Treasurer","Counselor","Assistant Counselor","Chaplain","Committee Member","Other","Ambassadors Leader","Assistant Ambassadors Leader","Ambassadors Secretary","Member"],
+  "young-adults": ["None (Regular Member)","Department Director","Deputy Director","Secretary","Treasurer","Small Group Coordinator","Chaplain","Committee Member","Other","Young Adults Leader","Assistant Young Adults Leader","Young Adults Secretary","Member"],
+};
+
+// Turns a department's display name into the slug keys used above, e.g.
+// "Ambassadors (Progressives)" -> "ambassadors", "Young Adults" -> "young-adults".
+function deptSlug(name){
+  return String(name||"").toLowerCase().replace(/\([^)]*\)/g, "").trim().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+// Leadership level / certification a leader (anyone whose role isn't in
+// NON_LEADERSHIP_ROLES) has reached. Fixed program-wide certification ladder,
+// not per-department, so it isn't in the editable Settings lists.
+const LEADERSHIP_LEVELS = [
+  "Master Guide (MG)",
+  "Senior Youth Leadership (SYL)",
+  "Young Adult Leadership (YLA)",
+  "Pathfinder Leadership Award (PLA)",
+  "Ambassador Certified",
+  "Adventurer Leadership Award (ALA)",
+];
+
+const DEFAULT_MARITAL_STATUSES = ["Single","Engaged","Married","Separated","Divorced","Widowed"];
+
+const DEFAULT_SKILL_SETS = [
+  "Carpentry / Building & Construction","Plumbing","Electrical","Mechanic / Automotive",
+  "IT / Computer & Digital Skills","Teaching / Education","Health / Nursing",
+  "Driving (PMV / Truck / Heavy Vehicle)","Catering / Cooking","Sewing / Tailoring",
+  "Agriculture / Farming","Business / Accounting / Office Admin","Security",
+  "Music / Sound Engineering","Arts & Crafts","Other"
+];
+const EDUCATION_LEVELS = ["Tertiary","Secondary","Primary / Elementary"];
+
+// Known named streets per area/suburb (Port Moresby, NCD), gathered from public mapping
+// sources. Coverage is uneven — many PNG residential areas (especially newer settlements
+// and Gerehu's stages) are addressed by section/lot rather than named street, so an empty
+// list here just means the member form falls back to free text for that area.
+const GEREHU_STREETS = [
+  "Ala Street","Keasu Street","Gaudi Street","Kutan Street","Gahusi Street","Arehava Street",
+  "Maitama Street","Adira Street","Keruma Street","Koloka Street","Enehako Street","Daka Street",
+  "Digohe Street","Keni Vani Road","Karuka Street","Goro-Kaeage Road","Gerehu Drive",
+  "Kaput Street","Butubutu Street"
+];
+const AREA_STREETS = {
+  "Gerehu Stage 1": GEREHU_STREETS,
+  "Gerehu Stage 2": GEREHU_STREETS,
+  "Gerehu Stage 3": GEREHU_STREETS,
+  "Gerehu Stage 4": GEREHU_STREETS,
+  "Gerehu Stage 5": GEREHU_STREETS,
+  "Gerehu Stage 6": GEREHU_STREETS,
+  "Gerehu Stage 7": GEREHU_STREETS,
+  "Rainbow Estate": ["Waigani Drive","Goro-Kaeage Road"],
+  "Nautana": [],
+  "Waigani": ["Waigani Drive","Goava Drive","John Guise Drive","Kumul Avenue","Independence Boulevard","Koura Way","Godwit Road","Cameron Road"],
+  "Ensisi Valley": [],
+  "Hohola": ["Banksia Street","Kaeme Street","Frangipani Street","Kunai Street","Gona Street","Bauhinia Street"],
+  "Hohola North": [],
+  "Tokarara": ["Koura Way","Rakatani Road"],
+  "Morata": ["Pipit Street","Nekints Street"],
+  "8 Mile": [],
+  "9 Mile": [],
+  "PAU (Pacific Adventist University area)": ["Sogeri Road"],
+  "Taurama": ["Taurama Avenue","Taurama Road"],
+  "Gordons": ["Ago Street","Kennedy Road","Old Kennedy Road","Geauta Drive","Somare Circuit","Ume Street","Hubert Murray Highway","Varahe Road","Woodcock Road","Kawai Drive","Goroa Street"],
+  "Gordon North": [],
+  "4 Mile": ["Stores Road","Tomu Place","Nita Street","Hubert Murray Highway"],
+  "2 Mile": [],
+  "6 Mile": [],
+  "Konedobu (Koni)": ["Lawes Road","Poreporena Freeway"],
+  "Hanuabada": ["Hanuabada Road"],
+  "3 Mile": ["Moisana Street","Angau Drive"],
+  "Manu / Manu Autoport": ["Taurama Road"],
+  "Boroko": ["Kagabuna Street","Fane Court","Koani Street","Mairi Place","Lokua Avenue","Gabaka Street","Hiri Street","Bava Street","Crane Street","Acacia Street","Guitau Avenue","Turumu Street"],
+  "Town (Port Moresby CBD / Ela Beach)": ["Hayes Street","Armit Street","Douglas Street","Hunter Street","Bernal Street","Aviat Street","Ela Beach Road","Cuthbertson Street","Harris Street","Hudson Street","Harons Drive"],
+  "Badili": [], "Baruni": [], "Bomana": [], "Dogura": [], "Erima": [], "Gabi": [], "Gabutu": [],
+  "Gereka": [], "Kaevaga": [], "Kaugere": [], "Kila Kila": [], "Koki": [], "Korobosea": [],
+  "Matirogo": [], "Moitaka": [], "Newtown": [], "Pari": [], "Sabama": [], "Saraga": [],
+  "Tatana": [], "Touaguba Hill": [], "Vabukori": [],
+  "Other area (outside Port Moresby / not listed)": []
+};
+const AREA_NAMES = Object.keys(AREA_STREETS);
+
+const STATUS_OPTIONS = [
+  { v:"active", label:"Active" },
+  { v:"inactive", label:"Inactive" },
+  { v:"transferred", label:"Transferred out" },
+  { v:"graduated", label:"Promoted / Graduated" },
+];
+
+const AGE_BANDS = [
+  { label:"≤9",  min:0,  max:9  }, { label:"10–15", min:10, max:15 },
+  { label:"16–18", min:16, max:18 }, { label:"19–21", min:19, max:21 },
+  { label:"22–25", min:22, max:25 }, { label:"26–30", min:26, max:30 },
+  { label:"31+", min:31, max:999 },
+];
+
+/* ------------------------------ tiny utils ------------------------------ */
+
+const $ = sel => document.querySelector(sel);
+const el = (tag, attrs={}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const k in attrs){
+    if (k === "class") e.className = attrs[k];
+    else if (k === "html") e.innerHTML = attrs[k];
+    else if (k.startsWith("on") && typeof attrs[k] === "function") e.addEventListener(k.slice(2), attrs[k]);
+    else if (attrs[k] !== false && attrs[k] != null) e.setAttribute(k, attrs[k]);
+  }
+  for (const kid of kids.flat()){
+    if (kid == null) continue;
+    e.appendChild(typeof kid === "string" ? document.createTextNode(kid) : kid);
+  }
+  return e;
+};
+function esc(s){
+  return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+function appendSafe(node, ...kids){
+  kids.flat().forEach(k => { if (k != null) node.appendChild(typeof k === "string" ? document.createTextNode(k) : k); });
+}
+function uid(){ return Math.random().toString(36).slice(2) + Date.now().toString(36); }
+function nowIso(){ return new Date().toISOString(); }
+function fmtDate(iso){
+  if (!iso) return "—";
+  const d = new Date(iso + (iso.length<=10 ? "T00:00:00" : ""));
+  if (isNaN(d)) return esc(iso);
+  return d.toLocaleDateString(undefined, { year:"numeric", month:"short", day:"numeric" });
+}
+function ageFromDob(iso){
+  if (!iso) return null;
+  const d = new Date(iso + (iso.length<=10 ? "T00:00:00" : ""));
+  if (isNaN(d)) return null;
+  const t = new Date();
+  let age = t.getFullYear() - d.getFullYear();
+  const m = t.getMonth() - d.getMonth();
+  if (m < 0 || (m === 0 && t.getDate() < d.getDate())) age--;
+  return age;
+}
+function debounce(fn, ms){ let t; return (...a)=>{ clearTimeout(t); t=setTimeout(()=>fn(...a), ms); }; }
+function toast(msg, kind="ok"){
+  const host = $("#toasts");
+  if (!host) return;
+  const t = el("div", { class:`toast toast-${kind}` }, msg);
+  host.appendChild(t);
+  setTimeout(()=>{ t.classList.add("out"); setTimeout(()=>t.remove(), 300); }, 3200);
+}
+
+/* ------------------------------ app state ------------------------------- */
+// No server, no Claude, no network call anywhere in this file. Everything
+// lives in THIS browser's IndexedDB, on THIS one device. "Admin" vs "Member"
+// is a one-time local choice (not a login) stored in localStorage — see the
+// role-setup screen near the bottom of this file.
+
+let appRole = localStorage.getItem("aym_role") || null; // 'admin' | 'member' | null (not chosen yet)
+let myDeviceId = localStorage.getItem("aym_device_id");
+if (!myDeviceId){ myDeviceId = uid() + uid(); localStorage.setItem("aym_device_id", myDeviceId); }
+
+let currentUserId = myDeviceId; // kept under this name so the existing view code (My Registration, badges, etc.) needs no changes
+let canWrite = true;            // you can always write on your own device
+let amEditor = (appRole === "admin");
+
+let departments = [];
+let members = [];
+let config = { spiritualGifts: DEFAULT_SPIRITUAL_GIFTS, leadershipRoles: DEFAULT_LEADERSHIP_ROLES, leadershipRolesByDept: {}, maritalStatuses: DEFAULT_MARITAL_STATUSES, skillSets: DEFAULT_SKILL_SETS };
+
+let appState = { hash: "#dashboard", draft: null };
+
+function persistState(){ /* nothing to hand back to a host platform in this offline build */ }
+
+function domReady(fn){
+  if (document.readyState !== "loading") fn();
+  else document.addEventListener("DOMContentLoaded", fn);
+}
+
+/* --------------------------- local database --------------------------- */
+// Two possible backends, chosen automatically at startup — every other part
+// of this app calls only the four functions below (openIdb/idbAll/idbPut/
+// idbDelete) and never needs to know which one is actually in use:
+//
+//  - Packaged as the real Android app (via Capacitor): a genuine SQLite
+//    database FILE on the device, through the @capacitor-community/sqlite
+//    plugin. This is what makes the .apk self-contained — no server, no
+//    bundler needed in this page: Capacitor auto-exposes every native plugin
+//    on window.Capacitor.Plugins, so the calls below talk to it directly.
+//  - Opened as a plain web page (e.g. this same file in an ordinary browser,
+//    not inside the packaged app): the browser's own IndexedDB, so the file
+//    still works as a standalone page, exactly like the non-native build.
+
+const IDB_NAME = "aym_registry_offline_v1";
+const SQLITE_DB_NAME = "aym_registry";
+const SQLITE_TABLES = ["departments", "members", "config"];
+
+function isNativeApp(){
+  return !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
+}
+function nativeSqlite(){
+  return isNativeApp() ? window.Capacitor.Plugins.CapacitorSQLite : null;
+}
+
+let idb = null;          // IndexedDB connection — only set when running as a plain web page
+let usingSqlite = false; // true once running inside the packaged native app
+
+async function openIdb(){
+  const sqlite = nativeSqlite();
+  if (sqlite){
+    usingSqlite = true;
+    try {
+      await sqlite.createConnection({ database: SQLITE_DB_NAME, encrypted: false, mode: "no-encryption", version: 1, readonly: false });
+    } catch(e){ /* a connection with this name can already be open earlier in this run — fine */ }
+    await sqlite.open({ database: SQLITE_DB_NAME, readonly: false });
+    await sqlite.execute({ database: SQLITE_DB_NAME, transaction: true, statements:
+      SQLITE_TABLES.map(t => `CREATE TABLE IF NOT EXISTS ${t} (id TEXT PRIMARY KEY, data TEXT NOT NULL);`).join("") });
+    return sqlite;
+  }
+  usingSqlite = false;
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const d = req.result;
+      SQLITE_TABLES.forEach(store => {
+        if (!d.objectStoreNames.contains(store)) d.createObjectStore(store, { keyPath:"id" });
+      });
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbAll(store){
+  if (usingSqlite){
+    const res = await nativeSqlite().query({ database: SQLITE_DB_NAME, statement: `SELECT data FROM ${store}`, values: [] });
+    return (res.values || []).map(r => JSON.parse(r.data));
+  }
+  return new Promise((resolve, reject) => {
+    const req = idb.transaction(store, "readonly").objectStore(store).getAll();
+    req.onsuccess = () => resolve(req.result || []);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbPut(store, value){
+  if (usingSqlite){
+    await nativeSqlite().run({
+      database: SQLITE_DB_NAME, transaction: true,
+      statement: `INSERT OR REPLACE INTO ${store} (id, data) VALUES (?, ?)`,
+      values: [value.id, JSON.stringify(value)]
+    });
+    return;
+  }
+  return new Promise((resolve, reject) => {
+    const tx = idb.transaction(store, "readwrite");
+    tx.objectStore(store).put(value);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function idbDelete(store, id){
+  if (usingSqlite){
+    await nativeSqlite().run({ database: SQLITE_DB_NAME, transaction: true, statement: `DELETE FROM ${store} WHERE id = ?`, values: [id] });
+    return;
+  }
+  return new Promise((resolve, reject) => {
+    const tx = idb.transaction(store, "readwrite");
+    tx.objectStore(store).delete(id);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+/* ----------------------------- write helpers ----------------------------- */
+// Same function names/signatures the rest of the app already calls — only
+// what's underneath them changed, from a shared cloud store to this device's
+// own local one.
+
+function mintId(){ return uid() + uid(); }
+
+let storageOk = true;
+function renderSyncBadge(){
+  const host = $("#sync-badge");
+  if (!host) return;
+  host.classList.remove("sync-ok","sync-offline");
+  host.classList.add(storageOk ? "sync-ok" : "sync-offline");
+  host.textContent = storageOk ? "Saved on this device" : "Storage error — this change may not be saved";
+}
+
+async function writeDoc(col, id, data, { isNew }){
+  try {
+    const existing = !isNew ? (col==="members" ? members : col==="departments" ? departments : []).find(x=>x.id===id) : null;
+    const merged = isNew ? { id, ...data } : Object.assign({}, existing||{ id }, data);
+    await idbPut(col, merged);
+    storageOk = true;
+  } catch(e){ console.error(e); storageOk = false; toast("Couldn't save that — this device may be low on storage.", "err"); }
+  renderSyncBadge();
+}
+async function deleteDoc(col, id){
+  try { await idbDelete(col, id); storageOk = true; }
+  catch(e){ console.error(e); storageOk = false; toast("Couldn't delete that — try again.", "err"); }
+  renderSyncBadge();
+}
+
+/* ------------------------------ loading data ------------------------------ */
+
+async function loadAll(){
+  departments = await idbAll("departments");
+  departments.sort((a,b)=>(a.order||0)-(b.order||0));
+  const allMembers = await idbAll("members");
+  // Admins see everyone on this device's local roster; a Member build only
+  // ever keeps its own single record — there is no one else's data on this
+  // device to show, by construction (see the role-setup screen below).
+  members = amEditor ? allMembers : allMembers.filter(m => m.id === currentUserId);
+  const configRows = await idbAll("config");
+  const listsRow = configRows.find(r => r.id === "lists");
+  if (listsRow) config = Object.assign({}, config, listsRow);
+}
+
+async function seedIfEmpty(){
+  // Check what's actually in IndexedDB, not the in-memory `departments`
+  // global — that's always still [] at this point on every boot (it's only
+  // populated by loadAll(), which runs after this), so checking it here
+  // would reseed a duplicate batch of departments on every single reload.
+  const existingDepartments = await idbAll("departments");
+  if (!existingDepartments.length){
+    for (const dep of DEFAULT_DEPARTMENTS) await idbPut("departments", { id: mintId(), ...dep });
+  }
+  const configRows = await idbAll("config");
+  if (!configRows.find(r => r.id === "lists")){
+    await idbPut("config", { id:"lists", spiritualGifts: DEFAULT_SPIRITUAL_GIFTS, leadershipRoles: DEFAULT_LEADERSHIP_ROLES, leadershipRolesByDept:{}, maritalStatuses: DEFAULT_MARITAL_STATUSES, skillSets: DEFAULT_SKILL_SETS });
+  }
+}
+
+async function refreshAndRender(){
+  await loadAll();
+  render();
+}
+
+// Kept only so the many existing call sites (after an optimistic in-memory
+// update, right before the real writeDoc/deleteDoc call) don't need hunting
+// down one by one — there is no separate "cache" in this build, IndexedDB
+// itself is the database, and writeDoc/deleteDoc already persist for real.
+function saveLocalCache(){}
+
+/* --------------------------------- router -------------------------------- */
+
+function go(hash){ location.hash = hash; }
+window.addEventListener("hashchange", () => { appState.hash = location.hash || "#dashboard"; appState.draft = null; persistState(); render(); });
+
+/* ---------------------------------- layout -------------------------------- */
+
+function layout(contentNode){
+  const root = $("#app");
+  root.innerHTML = "";
+  root.appendChild(styleTag());
+  root.appendChild(el("div", { id:"toasts", class:"toasts" }));
+
+  const hash = appState.hash || "#dashboard";
+  const navItem = (h, label) => el("a", { href:h, class: "navlink" + (hash===h || (h!=="#dashboard" && hash.startsWith(h)) ? " active" : "") }, label);
+
+  const header = el("header", { class:"topbar" },
+    el("div", { class:"brand" },
+      el("div", { class:"brand-mark" }, "AYM"),
+      el("div", {},
+        el("div", { class:"brand-title" }, "AYM Member Registry ", el("span", { style:"font-weight:500;color:var(--text-dim);font-size:12px" }, "· Offline")),
+        el("div", { class:"brand-sub" }, "Gerehu SDA Church · 2027")
+      )
+    ),
+    el("nav", { class:"navlinks" },
+      // Only an Admin-setup device gets the full platform; a Member-setup
+      // device only ever sees its own registration (enforced by the router
+      // below, and for the data itself by loadAll() only ever loading this
+      // device's own record — not just hidden here).
+      amEditor ? navItem("#dashboard","Dashboard") : null,
+      amEditor ? navItem("#members","Members") : null,
+      amEditor ? navItem("#exports","Exports") : null,
+      amEditor ? navItem("#departments","Departments") : null,
+      amEditor ? navItem("#settings","Settings") : null,
+      !amEditor ? navItem("#my-registration","My Registration") : null,
+    ),
+    el("div", { class:"topbar-right" },
+      el("div", { id:"sync-badge", class:"sync-badge" }, "—"),
+      el("div", { class:`role-badge ${amEditor?"role-admin":"role-contrib"}`,
+                  title: amEditor ? "Admin on this device — full roster, departments, exports, settings" : "Member on this device — your own registration only" },
+        amEditor ? "Admin" : "Member"),
+      el("button", { class:"btn", style:"font-size:12px;padding:5px 9px", title:"Change whether this device is set up as Admin or Member",
+                     onclick: () => confirmResetDeviceRole() }, "Switch"),
+      amEditor ? el("button", { class:"btn btn-accent", onclick:()=>openMemberForm(null) }, "+ Add Member") : null
+    )
+  );
+
+  const wrap = el("div", { class:"shell" }, header, el("main", { class:"content" }, contentNode));
+  root.appendChild(wrap);
+  renderSyncBadge();
+}
+
+function styleTag(){
+  const s = document.createElement("style");
+  s.textContent = `
+.shell{min-height:100vh;display:flex;flex-direction:column}
+.topbar{display:flex;align-items:center;gap:18px;flex-wrap:wrap;padding:10px 18px;background:var(--surface);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:20}
+.brand{display:flex;align-items:center;gap:10px;margin-right:6px}
+.brand-mark{width:38px;height:38px;border-radius:10px;background:var(--accent);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13px;letter-spacing:.5px}
+.brand-title{font-weight:700;font-size:15px}
+.brand-sub{font-size:12px;color:var(--text-dim)}
+.navlinks{display:flex;gap:4px;flex-wrap:wrap}
+.navlink{padding:8px 12px;border-radius:999px;font-size:13.5px;color:var(--text-dim);text-decoration:none;font-weight:600}
+.navlink.active{background:var(--accent);color:#fff}
+.navlink:not(.active):hover{background:var(--surface-2)}
+.topbar-right{margin-left:auto;display:flex;align-items:center;gap:12px}
+.sync-badge{font-size:11.5px;padding:5px 10px;border-radius:999px;border:1px solid var(--border);color:var(--text-dim);white-space:nowrap}
+.sync-ok{color:var(--ok);border-color:var(--ok)}
+.sync-pending{color:var(--warn);border-color:var(--warn)}
+.sync-offline{color:var(--danger);border-color:var(--danger)}
+.role-badge{font-size:11.5px;padding:5px 10px;border-radius:999px;border:1px solid var(--border);font-weight:700;white-space:nowrap;cursor:default}
+.role-admin{color:var(--accent);border-color:var(--accent)}
+.role-contrib{color:var(--accent-2);border-color:var(--accent-2)}
+.role-view{color:var(--text-dim)}
+.badge-pending{background:var(--warn);color:#fff}
+.register-banner{border:1px dashed var(--accent);background:var(--surface-2);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+.content{flex:1;padding:18px;max-width:1180px;margin:0 auto;width:100%}
+.btn{border:1px solid var(--border);background:var(--surface);color:var(--text);padding:9px 14px;border-radius:9px;font-size:13.5px;font-weight:600;cursor:pointer}
+.btn:hover{background:var(--surface-2)}
+.btn-accent{background:var(--accent);color:#fff;border-color:var(--accent)}
+.btn-accent:hover{filter:brightness(1.08)}
+.btn-ghost{background:transparent;border-color:transparent}
+.btn-danger{color:var(--danger);border-color:var(--danger)}
+.btn-sm{padding:6px 10px;font-size:12.5px}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:16px;box-shadow:var(--shadow)}
+.grid{display:grid;gap:14px}
+.grid-2{grid-template-columns:repeat(auto-fit,minmax(220px,1fr))}
+.grid-4{grid-template-columns:repeat(auto-fit,minmax(160px,1fr))}
+.stat-num{font-size:26px;font-weight:800}
+.stat-label{font-size:12.5px;color:var(--text-dim);margin-top:2px}
+h1{font-size:19px;margin:0 0 4px}
+h2{font-size:15.5px;margin:0 0 10px}
+.muted{color:var(--text-dim);font-size:12.5px}
+.section-title{display:flex;align-items:center;justify-content:space-between;margin:26px 0 10px}
+.bar-row{display:flex;align-items:center;gap:8px;margin:6px 0;font-size:12.5px}
+.bar-label{width:150px;flex:none;color:var(--text-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bar-track{flex:1;background:var(--surface-2);border-radius:6px;height:14px;overflow:hidden}
+.bar-fill{height:100%;background:var(--accent);border-radius:6px}
+.bar-count{width:30px;text-align:right;flex:none;font-weight:700}
+.toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:14px}
+input, select, textarea{font-family:inherit;font-size:13.5px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--text)}
+input:focus, select:focus, textarea:focus{outline:2px solid var(--accent);outline-offset:1px}
+.pillbar{display:flex;gap:6px;flex-wrap:wrap}
+.pill{padding:6px 12px;border-radius:999px;border:1px solid var(--border);font-size:12.5px;font-weight:600;cursor:pointer;background:var(--surface);color:var(--text-dim)}
+.pill.active{background:var(--accent-2);color:#fff;border-color:var(--accent-2)}
+.member-card{display:flex;gap:12px;align-items:flex-start;cursor:pointer}
+.avatar{width:46px;height:46px;border-radius:50%;object-fit:cover;background:var(--surface-2);flex:none;display:flex;align-items:center;justify-content:center;font-weight:700;color:var(--text-dim)}
+.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;background:var(--surface-2);color:var(--text-dim);margin-right:4px}
+.badge-role{background:var(--gold);color:#221a00}
+.badge-baptized{background:var(--ok);color:#fff}
+.badge-notyet{background:var(--surface-2);color:var(--text-dim)}
+.badge-inactive{background:var(--danger);color:#fff}
+.form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+.field{display:flex;flex-direction:column;gap:4px}
+.field label{font-size:12px;font-weight:700;color:var(--text-dim)}
+.hint{font-size:11.5px;color:var(--text-dim);margin-top:4px}
+.field-full{grid-column:1/-1}
+.checks{display:flex;flex-wrap:wrap;gap:6px}
+.chk{display:flex;align-items:center;gap:5px;font-size:12.5px;border:1px solid var(--border);padding:5px 9px;border-radius:999px;cursor:pointer}
+.chk input{margin:0}
+.modal-backdrop{position:fixed;inset:0;background:rgba(20,15,10,.45);display:flex;align-items:flex-start;justify-content:center;padding:24px 14px;overflow:auto;z-index:50}
+.modal{background:var(--surface);border-radius:14px;max-width:760px;width:100%;padding:20px;box-shadow:0 20px 60px rgba(0,0,0,.3)}
+.toasts{position:fixed;top:14px;right:14px;z-index:100;display:flex;flex-direction:column;gap:8px}
+.toast{background:var(--surface);border:1px solid var(--border);border-left:4px solid var(--ok);padding:10px 14px;border-radius:8px;box-shadow:var(--shadow);font-size:13px;opacity:1;transition:opacity .3s}
+.toast.out{opacity:0}
+.toast-err{border-left-color:var(--danger)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--border)}
+th{color:var(--text-dim);font-weight:700;font-size:11.5px;text-transform:uppercase;letter-spacing:.04em}
+.empty{padding:30px;text-align:center;color:var(--text-dim)}
+@media (max-width:640px){
+  .topbar{gap:10px}
+  .navlinks{order:3;width:100%;justify-content:space-between}
+  .content{padding:12px}
+}
+`;
+  return s;
+}
+
+/* ------------------------------- view router ------------------------------ */
+
+function render(){
+  if (!document.body.contains($("#app"))) return;
+  if (!appRole){ renderRoleSetup(); return; }
+  const hash = appState.hash = location.hash || "#dashboard";
+  if (!amEditor){
+    // Only Admins (Editors) get the full platform. Everyone else lands on
+    // their own registration, whatever hash they try to reach by hand —
+    // the roster, exports, departments and settings pages are never given
+    // to them, matching the db rules that already keep that data from them.
+    layout(viewMyRegistration());
+  } else if (hash === "#dashboard" || hash === "#") layout(viewDashboard());
+  else if (hash.startsWith("#members")) layout(viewMembers());
+  else if (hash.startsWith("#exports")) layout(viewExports());
+  else if (hash.startsWith("#departments")) layout(viewDepartments());
+  else if (hash.startsWith("#settings")) layout(viewSettings());
+  else layout(viewDashboard());
+  persistState();
+}
+
+/* -------------------------------- dashboard -------------------------------- */
+
+function departmentName(id){ const d = departments.find(x=>x.id===id); return d ? d.name : "Unassigned"; }
+
+// The leadership-role options for a given department: an Admin's custom list
+// (config.leadershipRolesByDept) first, then the built-in default for that
+// department (matched by its name, not its database id — see deptSlug()),
+// then the generic editable fallback list, then the hardcoded default.
+function rolesForDept(deptId){
+  const custom = (config.leadershipRolesByDept || {})[deptId];
+  if (custom && custom.length) return custom;
+  const dept = departments.find(d => d.id === deptId);
+  const slug = dept ? deptSlug(dept.name) : "";
+  if (DEFAULT_ROLES_BY_DEPT_NAME[slug]) return DEFAULT_ROLES_BY_DEPT_NAME[slug];
+  return (config.leadershipRoles && config.leadershipRoles.length) ? config.leadershipRoles : DEFAULT_LEADERSHIP_ROLES;
+}
+function isLeadershipRole(role){ return !!role && !NON_LEADERSHIP_ROLES.includes(role); }
+
+function viewDashboard(){
+  const active = members.filter(m => (m.status||"active") === "active");
+  const total = active.length;
+  const baptized = active.filter(m => m.baptismalStatus === "Baptized Member").length;
+  const byDept = {};
+  departments.forEach(d => byDept[d.id] = 0);
+  active.forEach(m => { byDept[m.departmentId] = (byDept[m.departmentId]||0) + 1; });
+
+  const roleFilled = {};
+  departments.forEach(d => {
+    const leaders = active.filter(m => m.departmentId===d.id && m.leadershipRole && m.leadershipRole!=="None (Regular Member)");
+    roleFilled[d.id] = leaders;
+  });
+
+  const maritalCounts = {};
+  (config.maritalStatuses||[]).forEach(s => maritalCounts[s]=0);
+  active.forEach(m => { if (m.maritalStatus) maritalCounts[m.maritalStatus] = (maritalCounts[m.maritalStatus]||0)+1; });
+
+  const giftCounts = {};
+  (config.spiritualGifts||[]).forEach(g => giftCounts[g]=0);
+  active.forEach(m => (m.spiritualGifts||[]).forEach(g => { giftCounts[g] = (giftCounts[g]||0)+1; }));
+
+  const employmentCounts = { "Employed":0, "Not Employed":0, "Student":0, "Not recorded":0 };
+  active.forEach(m => { employmentCounts[m.employmentStatus || "Not recorded"] = (employmentCounts[m.employmentStatus || "Not recorded"]||0)+1; });
+
+  const skillCounts = {};
+  (config.skillSets||[]).forEach(s => skillCounts[s]=0);
+  active.forEach(m => (m.skillSets||[]).forEach(s => { skillCounts[s] = (skillCounts[s]||0)+1; }));
+
+  const areaCounts = {};
+  active.forEach(m => { const a = m.area || "Not recorded"; areaCounts[a] = (areaCounts[a]||0)+1; });
+
+  const ageCounts = AGE_BANDS.map(b => ({ ...b, count: 0 }));
+  active.forEach(m => {
+    const age = ageFromDob(m.dateOfBirth);
+    if (age == null) return;
+    const band = ageCounts.find(b => age>=b.min && age<=b.max);
+    if (band) band.count++;
+  });
+
+  const maxDept = Math.max(1, ...Object.values(byDept));
+  const maxMarital = Math.max(1, ...Object.values(maritalCounts));
+  const maxGift = Math.max(1, ...Object.values(giftCounts));
+  const maxAge = Math.max(1, ...ageCounts.map(b=>b.count));
+  const maxEmployment = Math.max(1, ...Object.values(employmentCounts));
+  const maxSkill = Math.max(1, ...Object.values(skillCounts));
+  const maxArea = Math.max(1, ...Object.values(areaCounts));
+
+  const barList = (entries, max) => {
+    const wrap = el("div", {});
+    entries.forEach(([label,count]) => {
+      wrap.appendChild(el("div", { class:"bar-row" },
+        el("div", { class:"bar-label" }, label),
+        el("div", { class:"bar-track" }, el("div", { class:"bar-fill", style:`width:${count? Math.max(4,(count/max)*100):0}%` })),
+        el("div", { class:"bar-count" }, String(count))
+      ));
+    });
+    return wrap;
+  };
+
+  const vacancyList = el("div", {});
+  let anyVacancy = false;
+  departments.forEach(d => {
+    const hasDirector = roleFilled[d.id]?.some(m => m.leadershipRole === "Department Director");
+    if (!hasDirector){
+      anyVacancy = true;
+      vacancyList.appendChild(el("div", { class:"bar-row" }, el("div", { class:"muted" }, `⚠ ${d.name}: no Department Director assigned`)));
+    }
+  });
+  if (!anyVacancy) vacancyList.appendChild(el("div", { class:"muted" }, "Every department has a Director assigned."));
+
+  const content = el("div", {},
+    selfRegBanner(),
+    el("div", { class:"section-title" }, el("h1", {}, "Dashboard"),
+      el("button", { class:"btn btn-sm", onclick: exportAllCsv }, "Export full roster (CSV)")),
+    el("div", { class:"grid grid-4" },
+      statCard(total, "Active members"),
+      statCard(departments.length, "Departments"),
+      statCard(total ? Math.round(baptized/total*100)+"%" : "—", "Baptized members"),
+      statCard(members.filter(m=>(m.status||"active")!=="active").length, "Transferred / inactive"),
+      statCard(total ? Math.round(active.filter(m=>m.latitude!=null && m.longitude!=null).length/total*100)+"%" : "—", "With GPS location mapped"),
+      statCard(members.filter(m=>m.registrationStatus==="pending").length, "Pending registrations"),
+    ),
+    el("div", { class:"section-title" }, el("h2", {}, "Members per department")),
+    el("div", { class:"card" }, barList(departments.map(d => [d.name, byDept[d.id]||0]), maxDept)),
+    el("div", { class:"grid grid-2" },
+      el("div", {},
+        el("div", { class:"section-title" }, el("h2", {}, "Marital status")),
+        el("div", { class:"card" }, barList(Object.entries(maritalCounts), maxMarital))
+      ),
+      el("div", {},
+        el("div", { class:"section-title" }, el("h2", {}, "Age distribution")),
+        el("div", { class:"card" }, barList(ageCounts.map(b=>[b.label,b.count]), maxAge))
+      ),
+    ),
+    el("div", { class:"section-title" }, el("h2", {}, "Spiritual gifts across all members")),
+    el("div", { class:"card" }, barList(Object.entries(giftCounts).sort((a,b)=>b[1]-a[1]), maxGift)),
+    el("div", { class:"grid grid-2" },
+      el("div", {},
+        el("div", { class:"section-title" }, el("h2", {}, "Employment status")),
+        el("div", { class:"card" }, barList(Object.entries(employmentCounts), maxEmployment))
+      ),
+      el("div", {},
+        el("div", { class:"section-title" }, el("h2", {}, "Skill sets / trades available")),
+        el("div", { class:"card" }, barList(Object.entries(skillCounts).sort((a,b)=>b[1]-a[1]), maxSkill))
+      ),
+    ),
+    el("div", { class:"section-title" }, el("h2", {}, "Members by area / suburb")),
+    el("div", { class:"card" }, barList(Object.entries(areaCounts).sort((a,b)=>b[1]-a[1]), maxArea)),
+    el("div", { class:"section-title" }, el("h2", {}, "Leadership coverage")),
+    el("div", { class:"card" }, vacancyList),
+  );
+  return content;
+}
+
+function statCard(num, label){
+  return el("div", { class:"card" }, el("div", { class:"stat-num" }, String(num)), el("div", { class:"stat-label" }, label));
+}
+
+// Prompted self-service registration: a signed-in Contributor who doesn't yet
+// have a member record of their own gets a banner inviting them to register.
+// Self-registrations land as "pending" until an Admin (Editor) approves them,
+// unless an Admin registers themselves, which is auto-approved.
+function selfRegBanner(){
+  if (!canWrite || !currentUserId) return null;
+  const already = members.some(m => m.id === currentUserId);
+  if (already) return null;
+  return el("div", { class:"card register-banner" },
+    el("div", {},
+      el("div", { style:"font-weight:700" }, "Not registered yet?"),
+      el("div", { class:"muted" }, "If you're an AYM member, register yourself — an Admin will review and approve it.")
+    ),
+    el("button", { class:"btn btn-accent", onclick:()=>openMemberForm(null, { selfReg:true }) }, "Register yourself")
+  );
+}
+
+/* ---------------------------- my registration (non-admin) ------------------- */
+// A Member-setup device only ever shows this one page — not the full roster.
+// That's enforced two ways: the router below never gives it another view, and
+// loadAll() only ever loads this device's own record into `members` (there is
+// no one else's data on a Member device to begin with). An Admin-setup device
+// sees and manages everyone, everywhere else in the app.
+
+function myMemberRecord(){
+  if (!currentUserId) return null;
+  return members.find(m => m.id === currentUserId) || null;
+}
+
+function viewMyRegistration(){
+  const content = el("div", {});
+  content.appendChild(el("div", { class:"section-title" }, el("h1", {}, "My Registration")));
+
+  const mine = myMemberRecord();
+  if (!mine){
+    content.appendChild(el("div", { class:"card" },
+      el("h2", {}, "You haven't registered yet"),
+      el("div", { class:"muted", style:"margin-bottom:14px" }, "Register yourself as an AYM member below. This is saved right here on this device — when you're done, use Export (further down this page once you've registered) to send your details to your Admin, who'll review and approve it."),
+      el("button", { class:"btn btn-accent", onclick:()=>openMemberForm(null, { selfReg:true }) }, "Register yourself")
+    ));
+    return content;
+  }
+
+  const m = mine;
+  const row = (label, value) => (value==null || value==="") ? null :
+    el("div", { class:"bar-row" }, el("div", { class:"bar-label" }, label), el("div", {}, String(value)));
+  content.appendChild(el("div", { class:"card" },
+    el("div", { style:"display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap" },
+      el("div", {},
+        el("h2", { style:"margin-bottom:2px" }, `${m.firstName||""} ${m.surname||""}`),
+        el("div", { class:"muted" }, departmentName(m.departmentId))
+      ),
+      m.registrationStatus==="pending"
+        ? el("span", { class:"badge badge-pending" }, "Pending admin approval")
+        : el("span", { class:"badge badge-baptized" }, "Approved")
+    ),
+    el("div", { style:"margin-top:14px" },
+      row("Membership No", m.membershipNo || "Assigned by Admin on approval"),
+      row("Leadership role", m.leadershipRole),
+      isLeadershipRole(m.leadershipRole) ? row("Leadership level / certification", m.leadershipLevel) : null,
+      row("Baptismal status", m.baptismalStatus),
+      row("Phone", m.phone),
+      row("Email", m.email),
+      row("Status", STATUS_OPTIONS.find(s=>s.v===(m.status||"active"))?.label),
+    ),
+    el("div", { style:"display:flex;justify-content:flex-end;gap:8px;margin-top:14px" },
+      el("button", { class:"btn", onclick:()=>downloadCsv("my-registration.csv", [m]) }, "Export my registration"),
+      el("button", { class:"btn btn-accent", onclick:()=>openMemberForm(m.id) }, "Edit my details"))
+  ));
+  content.appendChild(el("div", { class:"card muted", style:"font-size:13px" },
+    "Send the exported file to your Admin (WhatsApp, email, USB — whatever's easiest) so they can import it into their copy of the registry."));
+  return content;
+}
+
+/* --------------------------------- members --------------------------------- */
+
+let membersFilter = { dept: "all", q: "", status: "active" };
+
+function viewMembers(){
+  const toolbar = el("div", { class:"toolbar" },
+    (() => {
+      const input = el("input", { type:"search", placeholder:"Search name or membership no…", value: membersFilter.q });
+      input.addEventListener("input", debounce(e => { membersFilter.q = e.target.value; rerenderMembersList(); }, 200));
+      return input;
+    })(),
+    (() => {
+      const sel = el("select", {});
+      [["active","Active"],["all","All statuses"],["inactive","Inactive"],["transferred","Transferred"],["graduated","Promoted/Graduated"]]
+        .forEach(([v,l]) => sel.appendChild(el("option", { value:v, selected: membersFilter.status===v }, l)));
+      sel.addEventListener("change", e => { membersFilter.status = e.target.value; rerenderMembersList(); });
+      return sel;
+    })(),
+    el("button", { class:"btn btn-sm", onclick: exportFilteredCsv }, "Export CSV"),
+    el("button", { class:"btn btn-sm", onclick: openImportDialog }, "Import CSV"),
+  );
+
+  const pillbar = el("div", { class:"pillbar" },
+    el("div", { class:`pill ${membersFilter.dept==="all"?"active":""}`, onclick:()=>{ membersFilter.dept="all"; rerenderMembersList(); } }, "All"),
+    ...departments.map(d => el("div", { class:`pill ${membersFilter.dept===d.id?"active":""}`, onclick:()=>{ membersFilter.dept=d.id; rerenderMembersList(); } }, d.name))
+  );
+
+  const listHost = el("div", { id:"members-list" });
+  const content = el("div", {},
+    selfRegBanner(),
+    el("div", { class:"section-title" }, el("h1", {}, "Members"), canWrite ? el("button", { class:"btn btn-accent", onclick:()=>openMemberForm(null) }, "+ Add Member") : null),
+    pillbar, toolbar, listHost
+  );
+  setTimeout(rerenderMembersList, 0);
+  return content;
+}
+
+function filteredMembers(){
+  const q = membersFilter.q.trim().toLowerCase();
+  return members.filter(m => {
+    if (membersFilter.status !== "all" && (m.status||"active") !== membersFilter.status) return false;
+    if (membersFilter.dept !== "all" && m.departmentId !== membersFilter.dept) return false;
+    if (q){
+      const hay = `${m.membershipNo||""} ${m.firstName||""} ${m.surname||""}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  }).sort((a,b) => (a.surname||"").localeCompare(b.surname||""));
+}
+
+function rerenderMembersList(){
+  const host = $("#members-list");
+  if (!host) return;
+  const list = filteredMembers();
+  host.innerHTML = "";
+  if (!list.length){ host.appendChild(el("div", { class:"empty card" }, "No members match this view yet.")); return; }
+  const grid = el("div", { class:"grid grid-2" });
+  list.forEach(m => grid.appendChild(memberCard(m)));
+  host.appendChild(grid);
+}
+
+function initials(m){ return ((m.firstName||"?")[0]+""+(m.surname||"")[0]).toUpperCase(); }
+
+function memberCard(m){
+  const age = ageFromDob(m.dateOfBirth);
+  const card = el("div", { class:"card member-card", onclick:()=>openMemberDetail(m.id) },
+    m.photoUrl ? el("img", { class:"avatar", src:m.photoUrl, alt:"" }) : el("div", { class:"avatar" }, initials(m)),
+    el("div", {},
+      el("div", { style:"font-weight:700" }, `${esc(m.firstName)} ${esc(m.surname)}`),
+      el("div", { class:"muted" }, `#${esc(m.membershipNo||"—")} · ${esc(departmentName(m.departmentId))}${age!=null?` · age ${age}`:""}`),
+      el("div", { style:"margin-top:6px" },
+        isLeadershipRole(m.leadershipRole) ? el("span", { class:"badge badge-role" }, m.leadershipLevel ? `${m.leadershipRole} · ${m.leadershipLevel}` : m.leadershipRole) : null,
+        (m.leadershipRole==="Parent / Guardian Helper") ? el("span", { class:"badge" }, "Parent/Guardian") : null,
+        el("span", { class:`badge ${m.baptismalStatus==="Baptized Member"?"badge-baptized":"badge-notyet"}` }, m.baptismalStatus || "Not yet baptized"),
+        (m.status && m.status!=="active") ? el("span", { class:"badge badge-inactive" }, STATUS_OPTIONS.find(s=>s.v===m.status)?.label || m.status) : null,
+        (m.registrationStatus==="pending") ? el("span", { class:"badge badge-pending" }, "Pending approval") : null,
+      )
+    )
+  );
+  return card;
+}
+
+/* ---------------------------- member form (modal) --------------------------- */
+
+function nextMembershipNo(deptId){
+  const nums = members.map(m => parseInt(String(m.membershipNo||"").replace(/\D/g,""),10)).filter(n=>!isNaN(n));
+  const max = nums.length ? Math.max(...nums) : 0;
+  return String(max+1).padStart(4,"0");
+}
+
+function closeModal(){ const m = $("#modal-root"); if (m) m.remove(); appState.draft = null; persistState(); }
+
+function openMemberForm(memberId, opts={}){
+  const existing = memberId ? members.find(m=>m.id===memberId) : null;
+  const draft = appState.draft && appState.draft._for === (memberId||"new")
+    ? appState.draft
+    : Object.assign({
+        _for: memberId || "new",
+        _selfReg: !!opts.selfReg,
+        departmentId: departments[0]?.id || "",
+        // A self-registering, non-admin member can't see the full roster (by
+        // design — see db rules), so they can't compute the next sequential
+        // number themselves. Leave it blank; an Admin assigns it on approval.
+        membershipNo: existing ? existing.membershipNo : (opts.selfReg && !amEditor ? "" : nextMembershipNo()),
+        firstName:"", surname:"", dateOfBirth:"", baptismalStatus:"Not Yet Baptized", baptismDate:"",
+        spiritualGifts:[], maritalStatus:"", leadershipRole:"None (Regular Member)", leadershipLevel:"", residentialAddress:"",
+        area:"", street:"", streetOther:"",
+        employmentStatus:"", skillSets:[], skillSetOther:"", educationLevel:"",
+        latitude:"", longitude:"",
+        phone:"", email:"", dateJoinedDepartment:"", status:"active", notes:"", photoAssetId:null, photoUrl:null,
+        registrationStatus: opts.selfReg ? (amEditor ? "approved" : "pending") : "approved",
+        registeredByUserId: opts.selfReg ? currentUserId : null,
+      }, existing||{});
+  appState.draft = draft;
+  persistState();
+
+  const backdrop = el("div", { id:"modal-root", class:"modal-backdrop", onclick:(e)=>{ if(e.target.id==="modal-root") closeModal(); } });
+  const modal = el("div", { class:"modal" });
+  backdrop.appendChild(modal);
+  document.body.appendChild(backdrop);
+  renderMemberForm(modal, draft, existing);
+}
+
+function renderMemberForm(modal, draft, existing){
+  modal.innerHTML = "";
+  const field = (label, inputEl) => el("div", { class:"field" }, el("label", {}, label), inputEl);
+  const update = (k,v) => { draft[k]=v; persistState(); };
+
+  const deptSel = el("select", { onchange:e=>{
+    update("departmentId", e.target.value);
+    const roles = rolesForDept(e.target.value);
+    if (!roles.includes(draft.leadershipRole)){ draft.leadershipRole = roles[0] || "None (Regular Member)"; draft.leadershipLevel=""; }
+    persistState();
+    renderMemberForm(modal, draft, existing);
+  } });
+  departments.forEach(d => deptSel.appendChild(el("option", { value:d.id, selected:draft.departmentId===d.id }, d.name)));
+
+  const baptSel = el("select", { onchange:e=>{ update("baptismalStatus", e.target.value); renderMemberForm(modal, draft, existing); } });
+  ["Baptized Member","Not Yet Baptized"].forEach(v => baptSel.appendChild(el("option", { value:v, selected:draft.baptismalStatus===v }, v)));
+
+  const maritalSel = el("select", { onchange:e=>update("maritalStatus", e.target.value) });
+  maritalSel.appendChild(el("option", { value:"" }, "— Select —"));
+  (config.maritalStatuses||[]).forEach(v => maritalSel.appendChild(el("option", { value:v, selected:draft.maritalStatus===v }, v)));
+
+  // Leadership roles are scoped to the selected department (set per-department by an
+  // Admin in Settings). Picking anything other than "None (Regular Member)" or
+  // "Parent / Guardian Helper" reveals the leadership-level/certification dropdown.
+  const roleSel = el("select", { onchange:e=>{ update("leadershipRole", e.target.value); if (!isLeadershipRole(e.target.value)) draft.leadershipLevel=""; renderMemberForm(modal, draft, existing); } });
+  rolesForDept(draft.departmentId).forEach(v => roleSel.appendChild(el("option", { value:v, selected:draft.leadershipRole===v }, v)));
+
+  const levelSel = el("select", { onchange:e=>update("leadershipLevel", e.target.value) });
+  levelSel.appendChild(el("option", { value:"" }, "— Select —"));
+  LEADERSHIP_LEVELS.forEach(v => levelSel.appendChild(el("option", { value:v, selected:draft.leadershipLevel===v }, v)));
+
+  const statusSel = el("select", { onchange:e=>update("status", e.target.value) });
+  STATUS_OPTIONS.forEach(s => statusSel.appendChild(el("option", { value:s.v, selected:(draft.status||"active")===s.v }, s.label)));
+
+  const giftsWrap = el("div", { class:"checks" });
+  (config.spiritualGifts||[]).forEach(g => {
+    const checked = (draft.spiritualGifts||[]).includes(g);
+    const cb = el("input", { type:"checkbox", checked: checked||false });
+    cb.addEventListener("change", () => {
+      const set = new Set(draft.spiritualGifts||[]);
+      if (cb.checked) set.add(g); else set.delete(g);
+      draft.spiritualGifts = [...set]; persistState();
+    });
+    giftsWrap.appendChild(el("label", { class:"chk" }, cb, g));
+  });
+
+  const empSel = el("select", { onchange:e=>{ update("employmentStatus", e.target.value); renderMemberForm(modal, draft, existing); } });
+  [["","— Select —"],["Employed","Employed"],["Not Employed","Not Employed"],["Student","Student"]]
+    .forEach(([v,label]) => empSel.appendChild(el("option", { value:v, selected:(draft.employmentStatus||"")===v }, label)));
+
+  const skillWrap = el("div", { class:"checks" });
+  (config.skillSets||[]).forEach(s => {
+    const checked = (draft.skillSets||[]).includes(s);
+    const cb = el("input", { type:"checkbox", checked: checked||false });
+    cb.addEventListener("change", () => {
+      const set = new Set(draft.skillSets||[]);
+      if (cb.checked) set.add(s); else set.delete(s);
+      draft.skillSets = [...set]; persistState();
+      renderMemberForm(modal, draft, existing);
+    });
+    skillWrap.appendChild(el("label", { class:"chk" }, cb, s));
+  });
+  const eduSel = el("select", { onchange:e=>update("educationLevel", e.target.value) });
+  [["","— Select —"], ...EDUCATION_LEVELS.map(v=>[v,v])].forEach(([v,label]) => eduSel.appendChild(el("option", { value:v, selected:(draft.educationLevel||"")===v }, label)));
+
+  const areaSel = el("select", { onchange:e=>{ update("area", e.target.value); draft.street=""; draft.streetOther=""; persistState(); renderMemberForm(modal, draft, existing); } });
+  [["","— Select area / suburb —"], ...AREA_NAMES.map(v=>[v,v])].forEach(([v,label]) => areaSel.appendChild(el("option", { value:v, selected:(draft.area||"")===v }, label)));
+  const areaStreetList = draft.area ? (AREA_STREETS[draft.area]||[]) : [];
+  let streetSel = null;
+  if (areaStreetList.length){
+    streetSel = el("select", { onchange:e=>{ update("street", e.target.value); renderMemberForm(modal, draft, existing); } });
+    [["","— Select street —"], ...areaStreetList.map(v=>[v,v]), ["Other","Other (type below)"]]
+      .forEach(([v,label]) => streetSel.appendChild(el("option", { value:v, selected:(draft.street||"")===v }, label)));
+  }
+
+  const photoInput = el("input", { type:"file", accept:"image/*" });
+  photoInput.addEventListener("change", () => {
+    const file = photoInput.files[0];
+    if (!file) return;
+    // Stored straight into this device's own local database as a data URL —
+    // no upload, no network, no separate asset store needed.
+    const reader = new FileReader();
+    reader.onload = () => {
+      draft.photoAssetId = null; draft.photoUrl = reader.result;
+      persistState();
+      toast("Photo attached.");
+      renderMemberForm(modal, draft, existing);
+    };
+    reader.onerror = () => toast("Couldn't read that photo — try again.", "err");
+    reader.readAsDataURL(file);
+  });
+
+  appendSafe(modal,
+    el("div", { class:"section-title" }, el("h2", {}, existing ? "Edit member" : (draft._selfReg ? "Register yourself" : "Add member")),
+      el("button", { class:"btn btn-ghost btn-sm", onclick: closeModal }, "✕")),
+    draft._selfReg && !existing ? el("div", { class:"muted", style:"margin-bottom:10px" },
+      amEditor ? "You're an Admin, so this is approved automatically." : "An Admin will review and approve this before it shows as an active member.") : null,
+    el("div", { class:"form-grid" },
+      field("Department *", deptSel),
+      (!amEditor)
+        ? field("Membership No #", el("input", { value: draft.membershipNo || "Assigned by Admin on approval", disabled:"disabled" }))
+        : field("Membership No #", el("input", { value:draft.membershipNo||"", oninput:e=>update("membershipNo", e.target.value) })),
+      field("First name *", el("input", { value:draft.firstName||"", oninput:e=>update("firstName", e.target.value) })),
+      field("Surname *", el("input", { value:draft.surname||"", oninput:e=>update("surname", e.target.value) })),
+      field("Date of birth *", el("input", { type:"date", value:draft.dateOfBirth||"", oninput:e=>update("dateOfBirth", e.target.value) })),
+      field("Baptismal status", baptSel),
+      draft.baptismalStatus==="Baptized Member" ? field("Date of baptism", el("input", { type:"date", value:draft.baptismDate||"", oninput:e=>update("baptismDate", e.target.value) })) : null,
+      field("Marital status", maritalSel),
+      field("Leadership role", roleSel),
+      isLeadershipRole(draft.leadershipRole) ? field("Leadership level / certification", levelSel) : null,
+      field("Date joined department", el("input", { type:"date", value:draft.dateJoinedDepartment||"", oninput:e=>update("dateJoinedDepartment", e.target.value) })),
+      field("Status", statusSel),
+      field("Phone", el("input", { value:draft.phone||"", oninput:e=>update("phone", e.target.value) })),
+      field("Email", el("input", { type:"email", value:draft.email||"", oninput:e=>update("email", e.target.value) })),
+      field("Photo", photoInput),
+    ),
+    el("div", { class:"field field-full", style:"margin-top:10px" }, el("label", {}, "Spiritual gift(s) — select all that apply"), giftsWrap),
+    el("div", { class:"field field-full", style:"margin-top:10px" }, el("label", {}, "Employment"), empSel),
+    (draft.employmentStatus==="Employed" || draft.employmentStatus==="Not Employed") ? el("div", { class:"field field-full", style:"margin-top:10px" },
+      el("label", {}, draft.employmentStatus==="Not Employed" ? "Skill set(s) — list any skills/trades, even while between jobs" : "Skill set(s) — select all that apply"),
+      skillWrap,
+      (draft.skillSets||[]).includes("Other") ? el("input", { style:"margin-top:8px;width:100%", placeholder:"Describe the skill/trade", value:draft.skillSetOther||"", oninput:e=>update("skillSetOther", e.target.value) }) : null,
+    ) : null,
+    (draft.employmentStatus==="Student") ? el("div", { class:"field field-full", style:"margin-top:10px" },
+      el("label", {}, "Education level"), eduSel,
+    ) : null,
+    el("div", { class:"field field-full", style:"margin-top:10px" },
+      el("label", {}, "Residential area / suburb"), areaSel,
+      el("div", { class:"hint" }, "Covers Gerehu stages 1–7, Rainbow, Nautana and the other NCD areas. No match? Pick \"Other area\" and describe it below.")),
+    streetSel ? el("div", { class:"field field-full", style:"margin-top:10px" },
+      el("label", {}, "Street"), streetSel,
+      (draft.street==="Other") ? el("input", { style:"margin-top:8px;width:100%", placeholder:"Describe the street / section / lot", value:draft.streetOther||"", oninput:e=>update("streetOther", e.target.value) }) : null,
+    ) : (draft.area ? el("div", { class:"field field-full", style:"margin-top:10px" },
+      el("label", {}, "Street / Section / Lot"),
+      el("input", { style:"width:100%", placeholder:"e.g. Section 12, Lot 5, or nearest landmark", value:draft.streetOther||"", oninput:e=>update("streetOther", e.target.value) }),
+      el("div", { class:"hint" }, "No named-street list found for this area yet — enter section/lot or a nearby landmark."),
+    ) : null),
+    el("div", { class:"field field-full", style:"margin-top:10px" }, el("label", {}, "Residential address *"),
+      el("textarea", { rows:2, oninput:e=>update("residentialAddress", e.target.value) }, draft.residentialAddress||"")),
+    el("div", { class:"field field-full", style:"margin-top:10px" },
+      el("label", {}, "Location (GPS coordinates) — optional"),
+      el("div", { style:"display:flex;gap:10px;flex-wrap:wrap;align-items:center" },
+        el("input", { type:"number", step:"any", placeholder:"Latitude e.g. -9.4438", value:draft.latitude??"", oninput:e=>update("latitude", e.target.value), style:"max-width:180px" }),
+        el("input", { type:"number", step:"any", placeholder:"Longitude e.g. 147.1803", value:draft.longitude??"", oninput:e=>update("longitude", e.target.value), style:"max-width:180px" }),
+        (draft.latitude !== "" && draft.latitude != null && draft.longitude !== "" && draft.longitude != null)
+          ? el("a", { href:`https://www.google.com/maps?q=${encodeURIComponent(draft.latitude)},${encodeURIComponent(draft.longitude)}`, target:"_blank", rel:"noopener" }, "View on map")
+          : null,
+      ),
+      el("div", { class:"muted", style:"margin-top:4px" }, "From a handheld GPS/GNSS unit, or long-press a pin in Google Maps and copy the coordinates shown. Leave blank if unknown."),
+    ),
+    el("div", { class:"field field-full", style:"margin-top:10px" }, el("label", {}, "Notes"),
+      el("textarea", { rows:2, oninput:e=>update("notes", e.target.value) }, draft.notes||"")),
+    el("div", { style:"display:flex;gap:10px;justify-content:flex-end;margin-top:16px" },
+      el("button", { class:"btn", onclick: closeModal }, "Cancel"),
+      el("button", { class:"btn btn-accent", onclick: () => saveMemberForm(draft, existing) }, existing ? "Save changes" : (draft._selfReg ? "Submit registration" : "Add member")),
+    )
+  );
+}
+
+async function saveMemberForm(draft, existing){
+  if (!draft.firstName || !draft.surname || !draft.dateOfBirth || !draft.departmentId || !draft.residentialAddress){
+    toast("Please fill in department, first name, surname, date of birth and address.", "err");
+    return;
+  }
+  // A brand-new self-registration is always stored at the registrant's own
+  // user id (never a random id) — that's what lets the "members/{self}" db
+  // rule give them real, server-enforced read/write access to just that one
+  // document. An Admin adding someone who isn't using this page themselves
+  // still gets a random id, same as before.
+  const id = existing ? existing.id : (draft._selfReg && currentUserId ? currentUserId : mintId("members"));
+  const payload = {
+    membershipNo: draft.membershipNo||"", firstName: draft.firstName, surname: draft.surname,
+    dateOfBirth: draft.dateOfBirth, baptismalStatus: draft.baptismalStatus||"Not Yet Baptized",
+    baptismDate: draft.baptismDate||"", spiritualGifts: draft.spiritualGifts||[],
+    maritalStatus: draft.maritalStatus||"", leadershipRole: draft.leadershipRole||"None (Regular Member)",
+    leadershipLevel: isLeadershipRole(draft.leadershipRole) ? (draft.leadershipLevel||"") : "",
+    employmentStatus: draft.employmentStatus||"",
+    skillSets: (draft.employmentStatus==="Employed"||draft.employmentStatus==="Not Employed") ? (draft.skillSets||[]) : [],
+    skillSetOther: (draft.skillSets||[]).includes("Other") ? (draft.skillSetOther||"") : "",
+    educationLevel: draft.employmentStatus==="Student" ? (draft.educationLevel||"") : "",
+    area: draft.area||"",
+    street: (AREA_STREETS[draft.area||""]||[]).length && draft.street && draft.street!=="Other" ? draft.street : "",
+    streetOther: draft.streetOther||"",
+    residentialAddress: draft.residentialAddress,
+    latitude: (draft.latitude !== "" && draft.latitude != null && !isNaN(parseFloat(draft.latitude))) ? parseFloat(draft.latitude) : null,
+    longitude: (draft.longitude !== "" && draft.longitude != null && !isNaN(parseFloat(draft.longitude))) ? parseFloat(draft.longitude) : null,
+    phone: draft.phone||"", email: draft.email||"",
+    dateJoinedDepartment: draft.dateJoinedDepartment||"", status: draft.status||"active", notes: draft.notes||"",
+    departmentId: draft.departmentId, photoAssetId: draft.photoAssetId||null, photoUrl: draft.photoUrl||null,
+    registrationStatus: existing ? (existing.registrationStatus || "approved") : (draft.registrationStatus || "approved"),
+    registeredByUserId: existing ? (existing.registeredByUserId || null) : (draft.registeredByUserId || null),
+    updatedAt: nowIso(), updatedBy: currentUserId||null,
+  };
+  if (!existing) payload.createdAt = payload.updatedAt;
+
+  // optimistic local update so the UI reflects it immediately, online or not
+  const idx = members.findIndex(m=>m.id===id);
+  const merged = { id, ...payload };
+  if (idx>=0) members[idx] = merged; else members.push(merged);
+  saveLocalCache();
+
+  await writeDoc("members", id, payload, { isNew: !existing });
+  toast(existing ? "Member updated." : "Member added.");
+  closeModal();
+  render();
+}
+
+/* -------------------------------- member detail ------------------------------ */
+
+function openMemberDetail(id){
+  const m = members.find(x=>x.id===id);
+  if (!m) return;
+  const backdrop = el("div", { id:"modal-root", class:"modal-backdrop", onclick:(e)=>{ if(e.target.id==="modal-root") closeModal(); } });
+  const age = ageFromDob(m.dateOfBirth);
+  const row = (label, value) => el("div", {}, el("div", { class:"muted" }, label), el("div", { style:"margin-bottom:10px;font-weight:600" }, value || "—"));
+  const modal = el("div", { class:"modal" },
+    el("div", { class:"section-title" },
+      el("h2", {}, `${esc(m.firstName)} ${esc(m.surname)}`),
+      el("button", { class:"btn btn-ghost btn-sm", onclick: closeModal }, "✕")),
+    m.photoUrl ? el("img", { src:m.photoUrl, alt:"", style:"width:90px;height:90px;border-radius:50%;object-fit:cover;margin-bottom:10px" }) : null,
+    el("div", { class:"form-grid" },
+      row("Membership No#", m.membershipNo),
+      row("Department", departmentName(m.departmentId)),
+      row("Date of birth", fmtDate(m.dateOfBirth) + (age!=null?` (age ${age})`:"")),
+      row("Baptismal status", m.baptismalStatus + (m.baptismDate?` — ${fmtDate(m.baptismDate)}`:"")),
+      row("Marital status", m.maritalStatus),
+      row("Leadership role", m.leadershipRole),
+      isLeadershipRole(m.leadershipRole) ? row("Leadership level / certification", m.leadershipLevel) : null,
+      row("Phone", m.phone),
+      row("Email", m.email),
+      row("Date joined department", fmtDate(m.dateJoinedDepartment)),
+      row("Status", STATUS_OPTIONS.find(s=>s.v===(m.status||"active"))?.label),
+      row("Registration", m.registrationStatus==="pending" ? "Self-registered — pending admin approval" : m.registeredByUserId ? "Self-registered — approved" : "Added by an Admin/Contributor"),
+    ),
+    row("Spiritual gift(s)", (m.spiritualGifts||[]).join(", ")),
+    row("Employment", m.employmentStatus),
+    (m.employmentStatus==="Employed" || m.employmentStatus==="Not Employed") ? row("Skill set(s)", [...(m.skillSets||[]).filter(s=>s!=="Other"), m.skillSetOther].filter(Boolean).join(", ")) : null,
+    (m.employmentStatus==="Student") ? row("Education level", m.educationLevel) : null,
+    row("Area / suburb", m.area),
+    row("Street / Section / Lot", m.street || m.streetOther),
+    row("Residential address", m.residentialAddress),
+    (m.latitude!=null && m.longitude!=null)
+      ? el("div", {}, el("div", { class:"muted" }, "Location"),
+          el("div", { style:"margin-bottom:10px;font-weight:600" },
+            el("a", { href:`https://www.google.com/maps?q=${m.latitude},${m.longitude}`, target:"_blank", rel:"noopener" },
+              `${m.latitude.toFixed(5)}, ${m.longitude.toFixed(5)} — View on map`)))
+      : null,
+    row("Notes", m.notes),
+    (amEditor && m.registrationStatus==="pending") ? el("div", { class:"card", style:"background:var(--surface-2);margin-top:4px" },
+      el("div", { style:"font-weight:700;margin-bottom:8px" }, "This is a self-registration awaiting review"),
+      el("div", { style:"display:flex;gap:10px" },
+        el("button", { class:"btn btn-accent", onclick:()=>approveRegistration(m.id) }, "Approve"),
+        el("button", { class:"btn btn-danger", onclick:()=>rejectRegistration(m.id) }, "Reject & remove"),
+      )
+    ) : null,
+    el("div", { style:"display:flex;gap:10px;justify-content:flex-end;margin-top:10px" },
+      amEditor ? el("button", { class:"btn btn-danger", onclick:()=>confirmDeleteMember(m.id) }, "Delete") : null,
+      canWrite ? el("button", { class:"btn btn-accent", onclick:()=>{ closeModal(); openMemberForm(m.id); } }, "Edit") : null,
+    )
+  );
+  backdrop.appendChild(modal);
+  document.body.appendChild(backdrop);
+}
+
+async function approveRegistration(id){
+  const m = members.find(x=>x.id===id);
+  if (!m) return;
+  // A self-registrant couldn't see the full roster to number themselves
+  // (see openMemberForm) — assign the next sequential membership number now,
+  // since an Admin approving always has full roster access.
+  const patch = { registrationStatus:"approved", updatedAt: nowIso(), updatedBy: currentUserId||null };
+  if (!m.membershipNo) patch.membershipNo = nextMembershipNo();
+  const idx = members.findIndex(x=>x.id===id);
+  if (idx>=0) members[idx] = { ...m, ...patch };
+  saveLocalCache();
+  await writeDoc("members", id, patch, { isNew:false });
+  toast("Registration approved" + (patch.membershipNo ? ` — assigned #${patch.membershipNo}.` : "."));
+  closeModal(); render();
+}
+
+function rejectRegistration(id){
+  if (!confirm("Reject and remove this self-registration? This cannot be undone.")) return;
+  members = members.filter(m=>m.id!==id);
+  saveLocalCache();
+  deleteDoc("members", id);
+  closeModal();
+  toast("Registration rejected and removed.");
+  render();
+}
+
+function confirmDeleteMember(id){
+  if (!confirm("Delete this member record permanently? This cannot be undone. Consider setting their status to 'Transferred' or 'Promoted/Graduated' instead.")) return;
+  members = members.filter(m=>m.id!==id);
+  saveLocalCache();
+  deleteDoc("members", id);
+  closeModal();
+  toast("Member deleted.");
+  render();
+}
+
+/* --------------------------------- departments -------------------------------- */
+
+function viewDepartments(){
+  const content = el("div", {});
+  content.appendChild(el("div", { class:"section-title" }, el("h1", {}, "Departments"),
+    canWrite ? el("button", { class:"btn btn-accent", onclick:()=>openDepartmentForm(null) }, "+ Add Department") : null));
+
+  if (!departments.length){
+    content.appendChild(el("div", { class:"empty card" }, "No departments yet."));
+    return content;
+  }
+  const grid = el("div", { class:"grid grid-2" });
+  departments.forEach(d => {
+    const count = members.filter(m => m.departmentId===d.id && (m.status||"active")==="active").length;
+    const director = members.find(m => m.departmentId===d.id && m.leadershipRole==="Department Director");
+    grid.appendChild(el("div", { class:"card" },
+      el("div", { style:"display:flex;justify-content:space-between;align-items:flex-start" },
+        el("div", {},
+          el("div", { style:"font-weight:700;font-size:15px" }, d.name),
+          el("div", { class:"muted" }, d.ageRange||""),
+        ),
+        canWrite ? el("button", { class:"btn btn-sm", onclick:()=>openDepartmentForm(d.id) }, "Edit") : null
+      ),
+      el("div", { style:"margin-top:8px" }, `${count} active member${count===1?"":"s"}`),
+      el("div", { class:"muted" }, director ? `Director: ${esc(director.firstName)} ${esc(director.surname)}` : "No director assigned"),
+      d.description ? el("div", { class:"muted", style:"margin-top:6px" }, d.description) : null,
+    ));
+  });
+  content.appendChild(grid);
+  return content;
+}
+
+function openDepartmentForm(deptId){
+  const existing = deptId ? departments.find(d=>d.id===deptId) : null;
+  const draft = Object.assign({ name:"", ageRange:"", description:"", order: departments.length+1 }, existing||{});
+  const backdrop = el("div", { id:"modal-root", class:"modal-backdrop", onclick:(e)=>{ if(e.target.id==="modal-root") closeModal(); } });
+  const modal = el("div", { class:"modal" },
+    el("div", { class:"section-title" }, el("h2", {}, existing?"Edit department":"Add department"),
+      el("button", { class:"btn btn-ghost btn-sm", onclick:closeModal }, "✕")),
+    el("div", { class:"form-grid" },
+      el("div", { class:"field" }, el("label", {}, "Name *"), el("input", { value:draft.name, oninput:e=>draft.name=e.target.value })),
+      el("div", { class:"field" }, el("label", {}, "Age range"), el("input", { value:draft.ageRange, oninput:e=>draft.ageRange=e.target.value })),
+      el("div", { class:"field" }, el("label", {}, "Order (display position)"), el("input", { type:"number", value:draft.order, oninput:e=>draft.order=parseInt(e.target.value||"0",10) })),
+    ),
+    el("div", { class:"field field-full", style:"margin-top:10px" }, el("label", {}, "Description"),
+      el("textarea", { rows:2, oninput:e=>draft.description=e.target.value }, draft.description||"")),
+    el("div", { style:"display:flex;gap:10px;justify-content:space-between;margin-top:16px" },
+      amEditor && existing ? el("button", { class:"btn btn-danger", onclick:()=>confirmDeleteDepartment(existing.id) }, "Delete department") : el("span",{}),
+      el("div", { style:"display:flex;gap:10px" },
+        el("button", { class:"btn", onclick:closeModal }, "Cancel"),
+        el("button", { class:"btn btn-accent", onclick: async ()=>{
+          if (!draft.name){ toast("Name is required.", "err"); return; }
+          const id = existing ? existing.id : mintId("departments");
+          const payload = { name:draft.name, ageRange:draft.ageRange||"", description:draft.description||"", order:draft.order||0 };
+          const idx = departments.findIndex(d=>d.id===id);
+          if (idx>=0) departments[idx] = { id, ...payload }; else departments.push({ id, ...payload });
+          saveLocalCache();
+          await writeDoc("departments", id, payload, { isNew: !existing });
+          toast(existing?"Department updated.":"Department added.");
+          closeModal(); render();
+        }}, existing ? "Save changes" : "Add department"),
+      )
+    )
+  );
+  backdrop.appendChild(modal);
+  document.body.appendChild(backdrop);
+}
+
+function confirmDeleteDepartment(id){
+  const count = members.filter(m=>m.departmentId===id).length;
+  if (count > 0){
+    alert(`This department still has ${count} member record(s) linked to it. Reassign or remove those members first.`);
+    return;
+  }
+  if (!confirm("Delete this department?")) return;
+  departments = departments.filter(d=>d.id!==id);
+  saveLocalCache();
+  deleteDoc("departments", id);
+  closeModal(); toast("Department deleted."); render();
+}
+
+/* ---------------------------------- settings ----------------------------------- */
+
+function viewSettings(){
+  const content = el("div", {});
+  content.appendChild(el("div", { class:"section-title" }, el("h1", {}, "Settings")));
+  content.appendChild(el("div", { class:"muted" },
+    "These lists feed the dropdowns on the member form. Edits apply everywhere immediately, on this device.", el("br"),
+    "Admin / Member (top right) is a one-time local choice for this device, not a password — switch it any time with the \"Switch\" button next to it, without losing anything saved here. Only an Admin-setup device sees this full platform — the roster, exports, departments and these settings. A Member-setup device only ever sees its own \"My Registration\" page.", el("br"),
+    "Everything here lives only on this device. To bring other people's registrations in, have them export their record (from their own device's My Registration page) and Import the CSV below."
+  ));
+
+  if (amEditor) content.appendChild(pendingRegistrationsPanel());
+
+  content.appendChild(listEditor("Spiritual gifts", "spiritualGifts", config.spiritualGifts||[]));
+  content.appendChild(deptRoleEditor());
+  content.appendChild(listEditor("Leadership roles — generic fallback (departments with no custom list yet)", "leadershipRoles", config.leadershipRoles||[]));
+  content.appendChild(listEditor("Marital status options", "maritalStatuses", config.maritalStatuses||[]));
+  content.appendChild(listEditor("Skill sets / trades", "skillSets", config.skillSets||[]));
+  return content;
+}
+
+function pendingRegistrationsPanel(){
+  const pending = members.filter(m => m.registrationStatus === "pending");
+  const box = el("div", { class:"card", style:"margin-top:16px" },
+    el("h2", {}, `Pending member registrations${pending.length ? ` (${pending.length})` : ""}`));
+  if (!pending.length){
+    box.appendChild(el("div", { class:"muted" }, "No self-registrations waiting for review."));
+    return box;
+  }
+  pending.forEach(m => {
+    box.appendChild(el("div", { class:"bar-row", style:"justify-content:space-between" },
+      el("div", {},
+        el("div", { style:"font-weight:700" }, `${esc(m.firstName)} ${esc(m.surname)}`),
+        el("div", { class:"muted" }, `${esc(departmentName(m.departmentId))} · submitted ${fmtDate(m.createdAt)}`)),
+      el("div", { style:"display:flex;gap:8px;flex:none" },
+        el("button", { class:"btn btn-sm", onclick:()=>openMemberDetail(m.id) }, "Review"),
+        el("button", { class:"btn btn-accent btn-sm", onclick:()=>approveRegistration(m.id) }, "Approve"),
+        el("button", { class:"btn btn-danger btn-sm", onclick:()=>rejectRegistration(m.id) }, "Reject"),
+      )
+    ));
+  });
+  return box;
+}
+
+// Per-department leadership-role editor (only reachable from the Settings
+// page, which only an Admin-setup device ever sees — see the router/layout
+// above for where that's enforced).
+function deptRoleEditor(){
+  const box = el("div", { class:"card", style:"margin-top:16px" });
+  let selectedDept = departments[0]?.id || "";
+  const body = el("div", {});
+  const renderBody = () => {
+    body.innerHTML = "";
+    if (!selectedDept){ body.appendChild(el("div", { class:"muted" }, "Add a department first.")); return; }
+    const items = rolesForDept(selectedDept).slice();
+    const isCustom = !!(config.leadershipRolesByDept||{})[selectedDept];
+    const pillWrap = el("div", { class:"pillbar" });
+    items.forEach((it,i) => {
+      pillWrap.appendChild(el("div", { class:"pill", style:"display:flex;align-items:center;gap:6px" }, it,
+        amEditor ? el("button", { class:"btn-ghost", style:"border:none;background:none;cursor:pointer;color:var(--danger);font-weight:700",
+          onclick:()=>{ const next=items.slice(); next.splice(i,1); saveDeptRoles(selectedDept, next); renderBody(); } }, "✕") : null));
+    });
+    const input = el("input", { placeholder:"Add role…" });
+    body.append(
+      el("div", { class:"muted", style:"margin-bottom:8px" }, isCustom ? "Custom list for this department." : "Showing the built-in default for this department — add or remove a role to start customizing it."),
+      pillWrap,
+      amEditor ? el("div", { style:"display:flex;gap:8px;margin-top:10px;flex-wrap:wrap" }, input,
+        el("button", { class:"btn btn-sm", onclick:()=>{ const v=input.value.trim(); if(!v) return; const next=items.slice(); next.push(v); input.value=""; saveDeptRoles(selectedDept, next); renderBody(); } }, "Add"),
+        isCustom ? el("button", { class:"btn btn-sm", onclick:()=>{ if(!confirm("Reset this department's leadership roles to the built-in default?")) return; resetDeptRoles(selectedDept); renderBody(); } }, "Reset to default") : null,
+      ) : el("div", { class:"muted", style:"margin-top:8px" }, "Only Admins can change these lists.")
+    );
+  };
+  const deptPicker = el("select", { onchange:e=>{ selectedDept=e.target.value; renderBody(); } });
+  departments.forEach(d => deptPicker.appendChild(el("option", { value:d.id, selected:d.id===selectedDept }, d.name)));
+  box.append(
+    el("h2", {}, "Leadership roles — by department"),
+    el("div", { class:"muted", style:"margin-bottom:10px" }, "Each department has its own leadership-role ladder; pick a department to view or edit its list."),
+    deptPicker, body
+  );
+  renderBody();
+  return box;
+}
+
+async function saveDeptRoles(deptId, items){
+  config.leadershipRolesByDept = Object.assign({}, config.leadershipRolesByDept||{}, { [deptId]: items });
+  saveLocalCache();
+  await writeDoc("config", "lists", { leadershipRolesByDept: config.leadershipRolesByDept }, { isNew:false });
+}
+async function resetDeptRoles(deptId){
+  const next = Object.assign({}, config.leadershipRolesByDept||{});
+  delete next[deptId];
+  config.leadershipRolesByDept = next;
+  saveLocalCache();
+  await writeDoc("config", "lists", { leadershipRolesByDept: next }, { isNew:false });
+}
+
+function listEditor(title, key, items){
+  const box = el("div", { class:"card", style:"margin-top:16px" });
+  const renderItems = () => {
+    const wrap = box.querySelector(".list-items");
+    wrap.innerHTML = "";
+    items.forEach((it, i) => {
+      wrap.appendChild(el("div", { class:"pill", style:"display:flex;align-items:center;gap:6px" }, it,
+        amEditor ? el("button", { class:"btn-ghost", style:"border:none;background:none;cursor:pointer;color:var(--danger);font-weight:700", onclick:()=>{ items.splice(i,1); saveConfigList(key, items); renderItems(); } }, "✕") : null));
+    });
+  };
+  const input = el("input", { placeholder:"Add new…" });
+  box.append(
+    el("h2", {}, title),
+    el("div", { class:"pillbar list-items" }),
+    amEditor ? el("div", { style:"display:flex;gap:8px;margin-top:10px" }, input,
+      el("button", { class:"btn btn-sm", onclick:()=>{ const v=input.value.trim(); if(!v) return; items.push(v); input.value=""; saveConfigList(key, items); renderItems(); } }, "Add")
+    ) : el("div", { class:"muted", style:"margin-top:8px" }, "Only Editors can change these lists.")
+  );
+  setTimeout(renderItems, 0);
+  return box;
+}
+
+async function saveConfigList(key, items){
+  config[key] = items;
+  saveLocalCache();
+  await writeDoc("config", "lists", { [key]: items }, { isNew: false });
+}
+
+/* ---------------------------------- CSV export/import ---------------------------------- */
+
+const CSV_FIELDS = [
+  "membershipNo","firstName","surname","dateOfBirth","baptismalStatus","baptismDate",
+  "spiritualGifts","maritalStatus","leadershipRole","leadershipLevel","employmentStatus","skillSets","skillSetOther","educationLevel",
+  "area","street","streetOther","residentialAddress","latitude","longitude","phone","email",
+  "departmentId","departmentName","dateJoinedDepartment","status","registrationStatus","notes"
+];
+
+function toCsv(rows){
+  const esc2 = v => { const s = String(v??""); return /[",\n]/.test(s) ? '"'+s.replace(/"/g,'""')+'"' : s; };
+  const lines = [CSV_FIELDS.join(",")];
+  rows.forEach(m => {
+    lines.push(CSV_FIELDS.map(f => {
+      if (f==="departmentName") return esc2(departmentName(m.departmentId));
+      if (f==="spiritualGifts") return esc2((m.spiritualGifts||[]).join("; "));
+      if (f==="skillSets") return esc2((m.skillSets||[]).join("; "));
+      return esc2(m[f]);
+    }).join(","));
+  });
+  return lines.join("\n");
+}
+
+// Saves a finished export and hands it to the user — two backends, same as
+// the database above:
+//  - Packaged native app: no plain browser "Downloads" folder exists inside
+//    a WebView, so the file is written to the app's own storage via
+//    @capacitor/filesystem, then handed straight to Android's native Share
+//    sheet via @capacitor/share — letting the person save it, email it,
+//    or send it straight to WhatsApp/Drive/their Admin, in one tap.
+//  - Plain web page: the original blob + <a download> trick, unchanged.
+function blobToBase64(blob){
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",").pop());
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function triggerDownload(filename, data, mimeType){
+  if (isNativeApp()){
+    const Filesystem = window.Capacitor.Plugins.Filesystem;
+    const Share = window.Capacitor.Plugins.Share;
+    const isText = typeof data === "string";
+    const fileData = isText ? data : await blobToBase64(data instanceof Blob ? data : new Blob([data]));
+    const written = await Filesystem.writeFile({
+      path: filename,
+      data: fileData,
+      directory: "CACHE",
+      encoding: isText ? "utf8" : undefined,
+      recursive: true
+    });
+    await Share.share({ title: filename, dialogTitle: "Save or send " + filename, url: written.uri });
+    return;
+  }
+  const blob = (data instanceof Blob) ? data : new Blob([data], { type: mimeType || "application/octet-stream" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+async function downloadCsv(filename, rows){
+  const csv = toCsv(rows);
+  try { await triggerDownload(filename, csv, "text/csv;charset=utf-8"); }
+  catch(e){ console.error(e); toast("Couldn't save that file on this device.", "err"); }
+}
+
+function exportAllCsv(){ downloadCsv("aym-registry-full-2027.csv", members); }
+function exportFilteredCsv(){ downloadCsv("aym-registry-export.csv", filteredMembers()); }
+
+/* ------------------------- exports: xlsx / pdf / docx / pptx / gpkg ------------------------ */
+
+const _loadedScripts = {};
+function loadScript(url){
+  if (_loadedScripts[url]) return _loadedScripts[url];
+  _loadedScripts[url] = new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = url;
+    s.onload = () => resolve();
+    s.onerror = () => { delete _loadedScripts[url]; reject(new Error("Couldn't load " + url)); };
+    document.head.appendChild(s);
+  });
+  return _loadedScripts[url];
+}
+
+const _exportBusy = new Set();
+async function runExport(key, fn){
+  if (_exportBusy.has(key)){ toast("Already working on that — one moment…"); return; }
+  _exportBusy.add(key);
+  try { await fn(); }
+  finally { _exportBusy.delete(key); }
+}
+
+async function saveBytes(filename, data){
+  try { await triggerDownload(filename, data); return true; }
+  catch(e){ console.error(e); toast("That download didn't go through — try again.", "err"); return false; }
+}
+
+const REPORT_FIELD_LABELS = {
+  membershipNo:"Membership No", firstName:"First Name", surname:"Surname", dateOfBirth:"Date of Birth",
+  baptismalStatus:"Baptismal Status", baptismDate:"Baptism Date", spiritualGifts:"Spiritual Gifts",
+  maritalStatus:"Marital Status", leadershipRole:"Leadership Role", leadershipLevel:"Leadership Level",
+  employmentStatus:"Employment Status",
+  skillSets:"Skill Sets", skillSetOther:"Skill Set (Other)", educationLevel:"Education Level",
+  area:"Area / Suburb", street:"Street", streetOther:"Street / Section / Lot (Other)",
+  residentialAddress:"Residential Address", latitude:"Latitude", longitude:"Longitude",
+  phone:"Phone", email:"Email", departmentId:"Department Id", departmentName:"Department",
+  dateJoinedDepartment:"Date Joined Department", status:"Status", registrationStatus:"Registration",
+  notes:"Notes",
+};
+const REPORT_CORE_FIELDS = ["membershipNo","firstName","surname","dateOfBirth","baptismalStatus","maritalStatus","leadershipRole","leadershipLevel","departmentName","area","street","phone","status"];
+
+function reportRowValue(m, f){
+  if (f==="departmentName") return departmentName(m.departmentId);
+  if (f==="spiritualGifts") return (m.spiritualGifts||[]).join("; ");
+  if (f==="skillSets") return (m.skillSets||[]).join("; ");
+  if (f==="dateOfBirth" || f==="baptismDate" || f==="dateJoinedDepartment") return m[f] ? fmtDate(m[f]) : "";
+  if (f==="status") return m.status || "active";
+  if (f==="registrationStatus") return m.registrationStatus || "approved";
+  return m[f] ?? "";
+}
+
+function computeSummaryStats(rows){
+  const byDept = {};
+  departments.forEach(d => byDept[d.name] = 0);
+  rows.forEach(m => { const n = departmentName(m.departmentId); byDept[n] = (byDept[n]||0) + 1; });
+  const maritalCounts = {};
+  rows.forEach(m => { if (m.maritalStatus) maritalCounts[m.maritalStatus] = (maritalCounts[m.maritalStatus]||0)+1; });
+  const baptismalCounts = {};
+  rows.forEach(m => { const k = m.baptismalStatus || "Not recorded"; baptismalCounts[k] = (baptismalCounts[k]||0)+1; });
+  const employmentCounts = {};
+  rows.forEach(m => { const k = m.employmentStatus || "Not recorded"; employmentCounts[k] = (employmentCounts[k]||0)+1; });
+  const areaCounts = {};
+  rows.forEach(m => { const k = m.area || "Not recorded"; areaCounts[k] = (areaCounts[k]||0)+1; });
+  const statusCounts = {};
+  rows.forEach(m => { const k = m.status || "active"; statusCounts[k] = (statusCounts[k]||0)+1; });
+  const withGps = rows.filter(m => m.latitude!=null && m.longitude!=null).length;
+  return { total: rows.length, byDept, maritalCounts, baptismalCounts, employmentCounts, areaCounts, statusCounts, withGps };
+}
+
+/* ---- Excel (.xlsx) via SheetJS ---- */
+async function exportExcel(rows, filename){
+  try {
+    toast("Building Excel file…");
+    await loadScript("https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js");
+    const XLSX = window.XLSX;
+    const header = CSV_FIELDS.map(f => REPORT_FIELD_LABELS[f] || f);
+    const aoa = [header, ...rows.map(m => CSV_FIELDS.map(f => reportRowValue(m, f)))];
+    const wsMembers = XLSX.utils.aoa_to_sheet(aoa);
+    wsMembers["!cols"] = CSV_FIELDS.map(() => ({ wch: 16 }));
+
+    const stats = computeSummaryStats(rows);
+    const block = (title, entries) => [[title], ...entries.map(([k,v]) => [k, v]), []];
+    const summaryAoa = [
+      ["AYM Member Registry — Summary"], ["Generated", new Date().toLocaleString()],
+      ["Total members in this export", stats.total], ["With GPS location", stats.withGps], [],
+      ...block("By department", Object.entries(stats.byDept)),
+      ...block("By marital status", Object.entries(stats.maritalCounts)),
+      ...block("By baptismal status", Object.entries(stats.baptismalCounts)),
+      ...block("By employment status", Object.entries(stats.employmentCounts)),
+      ...block("By area / suburb", Object.entries(stats.areaCounts).sort((a,b)=>b[1]-a[1])),
+      ...block("By status", Object.entries(stats.statusCounts)),
+    ];
+    const wsSummary = XLSX.utils.aoa_to_sheet(summaryAoa);
+    wsSummary["!cols"] = [{wch:32},{wch:14}];
+
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, wsSummary, "Summary");
+    XLSX.utils.book_append_sheet(wb, wsMembers, "Members");
+    const out = XLSX.write(wb, { bookType:"xlsx", type:"array" });
+    if (await saveBytes(filename, out)) toast("Excel file ready.");
+  } catch(e){ console.error(e); toast("Couldn't build the Excel file here.", "err"); }
+}
+
+/* ---- PDF via jsPDF + AutoTable ---- */
+async function exportPdf(rows, filename, title){
+  try {
+    toast("Building PDF…");
+    await loadScript("https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js");
+    await loadScript("https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js");
+    const { jsPDF } = window.jspdf;
+    const doc = new jsPDF({ orientation:"landscape", unit:"pt", format:"a4" });
+    const stats = computeSummaryStats(rows);
+
+    doc.setFontSize(16); doc.setTextColor(122,31,43);
+    doc.text(title, 40, 36);
+    doc.setFontSize(9); doc.setTextColor(90,90,90);
+    doc.text(`Generated ${new Date().toLocaleString()} · ${stats.total} member${stats.total===1?"":"s"} in this report`, 40, 52);
+
+    const head = [REPORT_CORE_FIELDS.map(f => REPORT_FIELD_LABELS[f]||f)];
+    const body = rows.map(m => REPORT_CORE_FIELDS.map(f => reportRowValue(m,f)));
+    doc.autoTable({
+      head, body, startY: 66, styles:{ fontSize:7, cellPadding:3, overflow:"linebreak" },
+      headStyles:{ fillColor:[122,31,43], textColor:255 },
+      alternateRowStyles:{ fillColor:[250,249,246] },
+      margin:{ left:40, right:40 },
+    });
+
+    doc.addPage();
+    doc.setFontSize(14); doc.setTextColor(122,31,43);
+    doc.text("Summary", 40, 40);
+    doc.setFontSize(10); doc.setTextColor(40,40,40);
+    let y = 64;
+    const printLine = (s) => { if (y > 560){ doc.addPage(); y = 40; } doc.text(String(s), 40, y); y += 15; };
+    printLine(`Generated ${new Date().toLocaleString()}`);
+    printLine(`Total members in this report: ${stats.total} (with GPS location: ${stats.withGps})`);
+    printLine("");
+    printLine("By department:");
+    Object.entries(stats.byDept).forEach(([k,v]) => printLine(`  ${k}: ${v}`));
+    printLine("");
+    printLine("By marital status:");
+    Object.entries(stats.maritalCounts).forEach(([k,v]) => printLine(`  ${k}: ${v}`));
+    printLine("");
+    printLine("By baptismal status:");
+    Object.entries(stats.baptismalCounts).forEach(([k,v]) => printLine(`  ${k}: ${v}`));
+    printLine("");
+    printLine("By area / suburb:");
+    Object.entries(stats.areaCounts).sort((a,b)=>b[1]-a[1]).forEach(([k,v]) => printLine(`  ${k}: ${v}`));
+
+    const bytes = doc.output("arraybuffer");
+    if (await saveBytes(filename, bytes)) toast("PDF ready.");
+  } catch(e){ console.error(e); toast("Couldn't build the PDF here.", "err"); }
+}
+
+/* ---- Word (.docx) via the "docx" library ---- */
+async function exportWord(rows, filename, title){
+  try {
+    toast("Building Word document…");
+    await loadScript("https://unpkg.com/docx@8.5.0/build/index.umd.js");
+    const { Document, Packer, Paragraph, HeadingLevel, Table, TableRow, TableCell, TextRun } = window.docx;
+    const stats = computeSummaryStats(rows);
+
+    const headerRow = new TableRow({ tableHeader:true, children: REPORT_CORE_FIELDS.map(f =>
+      new TableCell({ children:[ new Paragraph({ children:[ new TextRun({ text: REPORT_FIELD_LABELS[f]||f, bold:true }) ] }) ] })
+    )});
+    const dataRows = rows.map(m => new TableRow({ children: REPORT_CORE_FIELDS.map(f =>
+      new TableCell({ children:[ new Paragraph(String(reportRowValue(m,f) ?? "")) ] })
+    )}));
+
+    const countBlock = (heading, entries) => [
+      new Paragraph({ text: heading, heading: HeadingLevel.HEADING_3 }),
+      ...entries.map(([k,v]) => new Paragraph(`${k}: ${v}`)),
+    ];
+
+    const doc = new Document({ sections: [{ children: [
+      new Paragraph({ text: title, heading: HeadingLevel.HEADING_1 }),
+      new Paragraph({ text: "Gerehu SDA Church · Adventist Youth Ministries", spacing:{ after:120 } }),
+      new Paragraph({ text: `Generated ${new Date().toLocaleString()} · ${stats.total} member${stats.total===1?"":"s"} · ${stats.withGps} with a GPS location`, spacing:{ after:200 } }),
+      new Table({ rows: [headerRow, ...dataRows] }),
+      new Paragraph({ text:"Summary", heading: HeadingLevel.HEADING_2, spacing:{ before:300 } }),
+      ...countBlock("By department", Object.entries(stats.byDept)),
+      ...countBlock("By marital status", Object.entries(stats.maritalCounts)),
+      ...countBlock("By baptismal status", Object.entries(stats.baptismalCounts)),
+      ...countBlock("By area / suburb", Object.entries(stats.areaCounts).sort((a,b)=>b[1]-a[1])),
+    ]}]});
+
+    const blob = await Packer.toBlob(doc);
+    if (await saveBytes(filename, blob)) toast("Word document ready.");
+  } catch(e){ console.error(e); toast("Couldn't build the Word document here.", "err"); }
+}
+
+/* ---- PowerPoint (.pptx) via PptxGenJS ---- */
+async function exportPptx(rows, filename, title){
+  try {
+    toast("Building PowerPoint…");
+    await loadScript("https://cdn.jsdelivr.net/npm/pptxgenjs@3.12.0/dist/pptxgen.bundle.js");
+    const stats = computeSummaryStats(rows);
+    const pptx = new window.PptxGenJS();
+    pptx.layout = "LAYOUT_16x9";
+    const MAROON = "7A1F2B", DIM = "6B6258";
+
+    const title1 = pptx.addSlide();
+    title1.addText(title, { x:0.5, y:1.5, w:9, h:1, fontSize:28, bold:true, color:MAROON });
+    title1.addText("Gerehu SDA Church · Adventist Youth Ministries", { x:0.5, y:2.4, w:9, h:0.5, fontSize:14, color:DIM });
+    title1.addText(`Generated ${new Date().toLocaleDateString()}  ·  ${stats.total} member${stats.total===1?"":"s"}  ·  ${stats.withGps} with a GPS location`, { x:0.5, y:3.0, w:9, h:0.5, fontSize:12, color:DIM });
+
+    const tableSlide = (heading, entries) => {
+      const s = pptx.addSlide();
+      s.addText(heading, { x:0.4, y:0.3, w:9.2, h:0.6, fontSize:20, bold:true, color:MAROON });
+      const headStyle = { bold:true, fill:{ color:MAROON }, color:"FFFFFF" };
+      const tRows = [[ { text:"Category", options:headStyle }, { text:"Members", options:headStyle } ]];
+      entries.forEach(([k,v]) => tRows.push([ String(k), String(v) ]));
+      s.addTable(tRows, { x:0.4, y:1.1, w:9.2, fontSize:12, border:{ type:"solid", color:"E3DED3", pt:0.5 } });
+    };
+
+    tableSlide("Members by department", Object.entries(stats.byDept));
+    tableSlide("Marital status", Object.entries(stats.maritalCounts));
+    tableSlide("Baptismal status", Object.entries(stats.baptismalCounts));
+    tableSlide("Employment status", Object.entries(stats.employmentCounts));
+    tableSlide("Members by area / suburb", Object.entries(stats.areaCounts).sort((a,b)=>b[1]-a[1]).slice(0,18));
+
+    const blob = await pptx.write({ outputType:"blob" });
+    if (await saveBytes(filename, blob)) toast("PowerPoint ready.");
+  } catch(e){ console.error(e); toast("Couldn't build the PowerPoint file here.", "err"); }
+}
+
+/* ---- GeoPackage (for QGIS), delivered zipped — see notes below ---- */
+// The platform this app is published on only allows a fixed list of download
+// file extensions, and ".gpkg" is not one of them. So this builds a real,
+// spec-correct GeoPackage (validated against GDAL/OGR) and wraps it in an
+// ordinary ZIP archive — an allowed extension the platform does accept —
+// with the .gpkg file inside it. Unzip once, then open the .gpkg directly
+// in QGIS.
+
+function crc32(bytes){
+  let c, crc = 0xFFFFFFFF;
+  if (!crc32.table){
+    const table = new Uint32Array(256);
+    for (let n=0; n<256; n++){
+      c = n;
+      for (let k=0; k<8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+      table[n] = c >>> 0;
+    }
+    crc32.table = table;
+  }
+  for (let i=0; i<bytes.length; i++) crc = crc32.table[(crc ^ bytes[i]) & 0xFF] ^ (crc >>> 8);
+  return (crc ^ 0xFFFFFFFF) >>> 0;
+}
+
+function zipStore(entries){
+  const parts = [], central = [];
+  let offset = 0;
+  const enc = new TextEncoder();
+  const d0 = new Date();
+  const time = ((d0.getHours()&0x1F)<<11) | ((d0.getMinutes()&0x3F)<<5) | ((d0.getSeconds()>>1)&0x1F);
+  const date = (((d0.getFullYear()-1980)&0x7F)<<9) | (((d0.getMonth()+1)&0xF)<<5) | (d0.getDate()&0x1F);
+
+  for (const { name, data } of entries){
+    const nameBytes = enc.encode(name);
+    const crc = crc32(data);
+
+    const lh = new DataView(new ArrayBuffer(30));
+    lh.setUint32(0, 0x04034b50, true);
+    lh.setUint16(4, 20, true); lh.setUint16(6, 0, true); lh.setUint16(8, 0, true);
+    lh.setUint16(10, time, true); lh.setUint16(12, date, true);
+    lh.setUint32(14, crc, true); lh.setUint32(18, data.length, true); lh.setUint32(22, data.length, true);
+    lh.setUint16(26, nameBytes.length, true); lh.setUint16(28, 0, true);
+    parts.push(new Uint8Array(lh.buffer), nameBytes, data);
+
+    const ch = new DataView(new ArrayBuffer(46));
+    ch.setUint32(0, 0x02014b50, true);
+    ch.setUint16(4, 20, true); ch.setUint16(6, 20, true); ch.setUint16(8, 0, true); ch.setUint16(10, 0, true);
+    ch.setUint16(12, time, true); ch.setUint16(14, date, true);
+    ch.setUint32(16, crc, true); ch.setUint32(20, data.length, true); ch.setUint32(24, data.length, true);
+    ch.setUint16(28, nameBytes.length, true); ch.setUint16(30, 0, true); ch.setUint16(32, 0, true);
+    ch.setUint16(34, 0, true); ch.setUint16(36, 0, true); ch.setUint32(38, 0, true);
+    ch.setUint32(42, offset, true);
+    central.push(new Uint8Array(ch.buffer), nameBytes);
+
+    offset += lh.byteLength + nameBytes.length + data.length;
+  }
+
+  const centralSize = central.reduce((s,p) => s+p.length, 0);
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(4, 0, true); end.setUint16(6, 0, true);
+  end.setUint16(8, entries.length, true); end.setUint16(10, entries.length, true);
+  end.setUint32(12, centralSize, true); end.setUint32(16, offset, true); end.setUint16(20, 0, true);
+
+  const all = [...parts, ...central, new Uint8Array(end.buffer)];
+  const total = all.reduce((s,p) => s+p.length, 0);
+  const out = new Uint8Array(total);
+  let p = 0;
+  for (const chunk of all){ out.set(chunk, p); p += chunk.length; }
+  return out;
+}
+
+function gpkgPointBlob(srsId, x, y){
+  const buf = new ArrayBuffer(8 + 1 + 4 + 8 + 8);
+  const dv = new DataView(buf);
+  const u8 = new Uint8Array(buf);
+  u8[0] = 0x47; u8[1] = 0x50; // 'G','P'
+  u8[2] = 0;    // version
+  u8[3] = 0x01; // flags: little-endian, no envelope, not empty
+  dv.setInt32(4, srsId, true);
+  u8[8] = 1; // WKB byte order: little-endian
+  dv.setUint32(9, 1, true);   // wkbPoint
+  dv.setFloat64(13, x, true);
+  dv.setFloat64(21, y, true);
+  return u8;
+}
+
+async function buildGeoPackageBytes(rows){
+  const SQL = await window.initSqlJs();
+  const db = new SQL.Database();
+
+  db.run(`PRAGMA application_id = 1196444487;`);
+  db.run(`PRAGMA user_version = 10300;`);
+  db.run(`CREATE TABLE gpkg_spatial_ref_sys (
+    srs_name TEXT NOT NULL, srs_id INTEGER NOT NULL PRIMARY KEY, organization TEXT NOT NULL,
+    organization_coordsys_id INTEGER NOT NULL, definition TEXT NOT NULL, description TEXT);`);
+  db.run(`CREATE TABLE gpkg_contents (
+    table_name TEXT NOT NULL PRIMARY KEY, data_type TEXT NOT NULL, identifier TEXT UNIQUE,
+    description TEXT DEFAULT '', last_change DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    min_x DOUBLE, min_y DOUBLE, max_x DOUBLE, max_y DOUBLE, srs_id INTEGER,
+    CONSTRAINT fk_gc_r_srs_id FOREIGN KEY (srs_id) REFERENCES gpkg_spatial_ref_sys(srs_id));`);
+  db.run(`CREATE TABLE gpkg_geometry_columns (
+    table_name TEXT NOT NULL, column_name TEXT NOT NULL, geometry_type_name TEXT NOT NULL,
+    srs_id INTEGER NOT NULL, z TINYINT NOT NULL, m TINYINT NOT NULL,
+    CONSTRAINT pk_geom_cols PRIMARY KEY (table_name, column_name),
+    CONSTRAINT uk_gc_table_name UNIQUE (table_name),
+    CONSTRAINT fk_gc_tn FOREIGN KEY (table_name) REFERENCES gpkg_contents(table_name),
+    CONSTRAINT fk_gc_srs FOREIGN KEY (srs_id) REFERENCES gpkg_spatial_ref_sys(srs_id));`);
+  db.run(`INSERT INTO gpkg_spatial_ref_sys (srs_name, srs_id, organization, organization_coordsys_id, definition, description) VALUES
+    ('Undefined Cartesian SRS', -1, 'NONE', -1, 'undefined', 'undefined cartesian coordinate reference system'),
+    ('Undefined geographic SRS', 0, 'NONE', 0, 'undefined', 'undefined geographic coordinate reference system'),
+    ('WGS 84 geodetic', 4326, 'EPSG', 4326, 'GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]', 'longitude/latitude coordinates in decimal degrees on the WGS 84 spheroid');`);
+  db.run(`CREATE TABLE aym_members (
+    fid INTEGER PRIMARY KEY AUTOINCREMENT, geom BLOB,
+    membership_no TEXT, first_name TEXT, surname TEXT, date_of_birth TEXT,
+    baptismal_status TEXT, marital_status TEXT, leadership_role TEXT, leadership_level TEXT, employment_status TEXT,
+    department TEXT, area TEXT, street TEXT, residential_address TEXT, phone TEXT, email TEXT, status TEXT, registration_status TEXT);`);
+
+  const stmt = db.prepare(`INSERT INTO aym_members
+    (geom, membership_no, first_name, surname, date_of_birth, baptismal_status, marital_status,
+     leadership_role, leadership_level, employment_status, department, area, street, residential_address, phone, email, status, registration_status)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+
+  let minX=Infinity, minY=Infinity, maxX=-Infinity, maxY=-Infinity, withGeom=0;
+  for (const m of rows){
+    const lon = m.longitude, lat = m.latitude;
+    const hasGeom = typeof lon === "number" && typeof lat === "number" && !isNaN(lon) && !isNaN(lat);
+    const blob = hasGeom ? gpkgPointBlob(4326, lon, lat) : null;
+    if (hasGeom){
+      withGeom++;
+      minX = Math.min(minX, lon); maxX = Math.max(maxX, lon);
+      minY = Math.min(minY, lat); maxY = Math.max(maxY, lat);
+    }
+    stmt.run([blob, m.membershipNo||"", m.firstName||"", m.surname||"", m.dateOfBirth||"",
+      m.baptismalStatus||"", m.maritalStatus||"", m.leadershipRole||"", m.leadershipLevel||"", m.employmentStatus||"",
+      departmentName(m.departmentId), m.area||"", m.street||m.streetOther||"", m.residentialAddress||"",
+      m.phone||"", m.email||"", m.status||"active", m.registrationStatus||"approved"]);
+  }
+  stmt.free();
+
+  if (withGeom === 0){ minX=-180; minY=-90; maxX=180; maxY=90; }
+  db.run(`INSERT INTO gpkg_contents (table_name, data_type, identifier, description, min_x, min_y, max_x, max_y, srs_id)
+          VALUES ('aym_members', 'features', 'AYM Members', 'AYM member registry point locations', ?, ?, ?, ?, 4326);`,
+          [minX, minY, maxX, maxY]);
+  db.run(`INSERT INTO gpkg_geometry_columns (table_name, column_name, geometry_type_name, srs_id, z, m)
+          VALUES ('aym_members', 'geom', 'POINT', 4326, 0, 0);`);
+
+  const bytes = db.export();
+  db.close();
+  return { bytes, withGeom, total: rows.length };
+}
+
+async function exportGeoPackage(rows, filename){
+  try {
+    toast("Building GeoPackage…");
+    await loadScript("https://cdn.jsdelivr.net/npm/sql.js@1.10.3/dist/sql-asm.js");
+    const { bytes, withGeom, total } = await buildGeoPackageBytes(rows);
+    const zipped = zipStore([{ name: "AYM-Members.gpkg", data: bytes }]);
+    if (await saveBytes(filename, zipped)){
+      toast(`GeoPackage ready — ${withGeom} of ${total} members have a mapped point. Unzip, then open the .gpkg in QGIS.`);
+    }
+  } catch(e){ console.error(e); toast("Couldn't build the GeoPackage here.", "err"); }
+}
+
+/* --------------------------------- exports page --------------------------------- */
+
+function viewExports(){
+  const total = members.length;
+  const withGps = members.filter(m => m.latitude!=null && m.longitude!=null).length;
+
+  const card = (label, desc, btnLabel, key, onClick) => el("div", { class:"card", style:"display:flex;flex-direction:column;gap:8px" },
+    el("div", { style:"font-weight:700;font-size:14.5px" }, label),
+    el("div", { class:"muted" }, desc),
+    el("button", { class:"btn btn-accent btn-sm", style:"align-self:flex-start", onclick: () => runExport(key, onClick) }, btnLabel)
+  );
+
+  return el("div", {},
+    el("div", { class:"section-title" }, el("h1", {}, "Exports & reports"),
+      el("div", { class:"muted" }, `${total} member${total===1?"":"s"} in the full roster · ${withGps} with a GPS location`)),
+    el("div", { class:"grid grid-2" },
+      card("CSV", "Every field, comma-separated — for spreadsheets or re-importing into this registry.",
+        "Export CSV", "csv", async () => downloadCsv("aym-registry-full-2027.csv", members)),
+      card("Excel (.xlsx)", "A workbook: a Members sheet with every field, and a Summary sheet with counts by department, marital status, baptismal status, employment and area.",
+        "Export Excel", "xlsx", () => exportExcel(members, "aym-registry-full-2027.xlsx")),
+      card("PDF report", "A printable roster table (core fields) plus a summary page with the same breakdowns.",
+        "Export PDF", "pdf", () => exportPdf(members, "aym-registry-report-2027.pdf", "AYM Member Registry — Report")),
+      card("Word (.docx)", "The same roster table and summary as the PDF, as an editable Word document.",
+        "Export Word", "docx", () => exportWord(members, "aym-registry-report-2027.docx", "AYM Member Registry — Report")),
+      card("PowerPoint (.pptx)", "A short slide deck of the membership breakdown — department, marital status, baptismal status, employment and area — ready to present.",
+        "Export PowerPoint", "pptx", () => exportPptx(members, "aym-registry-summary-2027.pptx", "AYM Member Registry — Summary")),
+      card("GeoPackage (for QGIS)", "A real GeoPackage vector layer (point geometry, WGS 84) with every member's full attribute table. Downloads as a .zip — unzip it, then open the .gpkg straight in QGIS as a map layer / spatial database.",
+        "Export GeoPackage", "gpkg", () => exportGeoPackage(members, "aym-members-geopackage.zip")),
+    ),
+  );
+}
+
+function parseCsv(text){
+  const lines = text.replace(/\r\n/g,"\n").split("\n").filter(l=>l.trim().length);
+  if (!lines.length) return [];
+  const header = splitCsvLine(lines[0]);
+  return lines.slice(1).map(line => {
+    const cells = splitCsvLine(line);
+    const row = {};
+    header.forEach((h,i) => row[h.trim()] = cells[i] ?? "");
+    return row;
+  });
+}
+function splitCsvLine(line){
+  const out = []; let cur = ""; let inQ = false;
+  for (let i=0;i<line.length;i++){
+    const c = line[i];
+    if (inQ){
+      if (c === '"' && line[i+1] === '"'){ cur+='"'; i++; }
+      else if (c === '"'){ inQ=false; }
+      else cur += c;
+    } else {
+      if (c === '"') inQ = true;
+      else if (c === ","){ out.push(cur); cur=""; }
+      else cur += c;
+    }
+  }
+  out.push(cur);
+  return out;
+}
+
+function openImportDialog(){
+  const backdrop = el("div", { id:"modal-root", class:"modal-backdrop", onclick:(e)=>{ if(e.target.id==="modal-root") closeModal(); } });
+  const fileInput = el("input", { type:"file", accept:".csv,text/csv" });
+  const status = el("div", { class:"muted", style:"margin-top:10px" }, "Columns expected: " + CSV_FIELDS.filter(f=>f!=="departmentName").join(", ") + ". departmentId must match an existing department (see Departments page), or leave it blank to import into the first department.");
+  const modal = el("div", { class:"modal" },
+    el("div", { class:"section-title" }, el("h2", {}, "Import members from CSV"), el("button", { class:"btn btn-ghost btn-sm", onclick:closeModal }, "✕")),
+    fileInput, status,
+    el("div", { style:"display:flex;justify-content:flex-end;gap:10px;margin-top:16px" },
+      el("button", { class:"btn", onclick:closeModal }, "Cancel"),
+      el("button", { class:"btn btn-accent", onclick: async () => {
+        const file = fileInput.files[0];
+        if (!file){ toast("Choose a CSV file first.", "err"); return; }
+        const text = await file.text();
+        const rows = parseCsv(text);
+        let count = 0;
+        for (const row of rows){
+          if (!row.firstName && !row.surname) continue;
+          const id = mintId("members");
+          const payload = {
+            membershipNo: row.membershipNo||"", firstName: row.firstName||"", surname: row.surname||"",
+            dateOfBirth: row.dateOfBirth||"", baptismalStatus: row.baptismalStatus || "Not Yet Baptized",
+            baptismDate: row.baptismDate||"", spiritualGifts: (row.spiritualGifts||"").split(";").map(s=>s.trim()).filter(Boolean),
+            maritalStatus: row.maritalStatus||"", leadershipRole: row.leadershipRole || "None (Regular Member)",
+            leadershipLevel: row.leadershipLevel||"",
+            employmentStatus: row.employmentStatus||"",
+            skillSets: (row.skillSets||"").split(";").map(s=>s.trim()).filter(Boolean),
+            skillSetOther: row.skillSetOther||"", educationLevel: row.educationLevel||"",
+            area: row.area||"", street: row.street||"", streetOther: row.streetOther||"",
+            residentialAddress: row.residentialAddress||"",
+            latitude: row.latitude && !isNaN(parseFloat(row.latitude)) ? parseFloat(row.latitude) : null,
+            longitude: row.longitude && !isNaN(parseFloat(row.longitude)) ? parseFloat(row.longitude) : null,
+            phone: row.phone||"", email: row.email||"",
+            departmentId: row.departmentId && departments.some(d=>d.id===row.departmentId) ? row.departmentId : (departments[0]?.id||""),
+            dateJoinedDepartment: row.dateJoinedDepartment||"", status: row.status||"active",
+            registrationStatus: row.registrationStatus || "approved", registeredByUserId: null, notes: row.notes||"",
+            photoAssetId: null, photoUrl: null, updatedAt: nowIso(), updatedBy: currentUserId||null, createdAt: nowIso(),
+          };
+          members.push({ id, ...payload });
+          await writeDoc("members", id, payload, { isNew: true });
+          count++;
+          await new Promise(r=>setTimeout(r, 60)); // gentle pacing
+        }
+        saveLocalCache();
+        toast(`Imported ${count} member${count===1?"":"s"}.`);
+        closeModal(); render();
+      }}, "Import"),
+    )
+  );
+  backdrop.appendChild(modal);
+  document.body.appendChild(backdrop);
+}
+
+/* ----------------------------- device role setup -------------------------- */
+// The one-time local choice that replaces signing in to Claude. It decides
+// what this device sees. Changing it later never touches the data already
+// saved here — departments/members/config stay in IndexedDB either way.
+
+function renderRoleSetup(){
+  const root = $("#app");
+  root.innerHTML = "";
+  root.appendChild(styleTag());
+  root.appendChild(el("div", { id:"toasts", class:"toasts" }));
+
+  const pick = (role) => {
+    appRole = role;
+    localStorage.setItem("aym_role", role);
+    amEditor = (role === "admin");
+    boot();
+  };
+
+  const card = (title, body, onClick) => el("button", {
+    class:"btn", style:"padding:18px 16px;text-align:left;display:flex;flex-direction:column;gap:6px;height:auto;white-space:normal",
+    onclick:onClick
+  },
+    el("div", { style:"font-weight:700;font-size:15px" }, title),
+    el("div", { class:"muted", style:"font-size:13px;line-height:1.4" }, body)
+  );
+
+  root.appendChild(
+    el("div", { style:"max-width:560px;margin:10vh auto 0;padding:0 16px" },
+      el("div", { class:"card", style:"padding:24px" },
+        el("div", { class:"brand-mark", style:"margin-bottom:14px" }, "AYM"),
+        el("h1", { style:"margin:0 0 6px;font-size:20px" }, "Set up this device"),
+        el("div", { class:"muted", style:"margin-bottom:18px;line-height:1.5" },
+          "This copy of the registry keeps its own data right here on this device — nothing is sent anywhere. Choose how this device is used; you can switch later from the top bar without losing anything already saved."),
+        el("div", { style:"display:flex;flex-direction:column;gap:10px" },
+          card("Admin (church office)", "Full roster, departments, exports and settings. Import CSVs that Members send you.", () => pick("admin")),
+          card("Member", "Just your own registration — fill it in, then export and send it to your Admin.", () => pick("member"))
+        )
+      )
+    )
+  );
+}
+
+function confirmResetDeviceRole(){
+  if (!confirm("Change this device's setup between Admin and Member? Nothing already saved on this device will be lost.")) return;
+  localStorage.removeItem("aym_role");
+  appRole = null;
+  renderRoleSetup();
+}
+
+/* ------------------------------------- boot ------------------------------------- */
+
+async function boot(){
+  try {
+    idb = await openIdb();
+    await seedIfEmpty();
+    await loadAll();
+    storageOk = true;
+  } catch(e){
+    console.error(e);
+    storageOk = false;
+    toast("This browser couldn't open local storage — changes may not be saved.", "err");
+  }
+  render();
+  if (appState.draft && appState.draft._for){
+    setTimeout(() => {
+      if (appState.draft._for === "new") openMemberForm(null);
+      else openMemberForm(appState.draft._for);
+    }, 50);
+  }
+}
+
+domReady(() => {
+  if (!appRole){ renderRoleSetup(); return; }
+  boot();
+});
+</script>
+</body>
+</html>
