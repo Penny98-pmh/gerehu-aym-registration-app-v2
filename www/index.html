@@ -37,11 +37,10 @@ button{font-family:inherit}
 
    Vanilla JS, no framework. This same file also runs as a plain web page
    (then it falls back to the browser's IndexedDB), but its real home is
-   inside the packaged Android app: no server, no network call anywhere in
-   this file, and a genuine SQLite database FILE on the device itself via
-   the @capacitor-community/sqlite plugin (see openIdb/idbAll/idbPut/
-   idbDelete below) — install the .apk and it works, forever, with zero
-   connectivity, for as long as the app stays installed.
+   inside the packaged Android app: a genuine SQLite database FILE on the
+   device itself via the @capacitor-community/sqlite plugin (see openIdb/
+   idbAll/idbPut/idbDelete below) — install the .apk and it works, forever,
+   with zero connectivity, for as long as the app stays installed.
 
    There is no shared live database and no login: "Admin" vs "Member" is a
    one-time local choice made on first run (see the role-setup screen near
@@ -49,6 +48,13 @@ button{font-family:inherit}
    its own independent copy of the data; copies are reconciled by hand using
    the CSV Export/Import already built into this app — a Member exports
    their own registration and sends the file to their Admin, who imports it.
+
+   The one deliberate exception is the "Sync now" button on an Admin-setup
+   device's Settings page (see the "admin sync" section below): it makes a
+   single, opt-in network call to this church's own Supabase project to pull
+   in registrations submitted through the public web link, as an alternative
+   to a Member sending a CSV by hand. Nothing else in this file ever touches
+   the network.
 
    Photos are read straight off the device and stored as data: URLs inside
    the member's own database row. File exports (CSV, Excel, PDF, Word,
@@ -394,6 +400,87 @@ async function deleteDoc(col, id){
   try { await idbDelete(col, id); storageOk = true; }
   catch(e){ console.error(e); storageOk = false; toast("Couldn't delete that — try again.", "err"); }
   renderSyncBadge();
+}
+
+/* ------------------------------ admin sync --------------------------------- */
+// The one deliberate network call in this app: pulling in registrations that
+// came from the public web link — a separate, shared database this church
+// runs for free on Supabase (the live registry page has the web side of
+// this, under its own Settings > "Pending web registrations"). Everything
+// else in this app stays fully offline; this only ever runs when an Admin
+// taps "Sync now" in Settings.
+
+const ADMIN_API_URL = "https://dovibyrcfnxeathudjgx.supabase.co/functions/v1/admin-api";
+
+function getAdminSecret(){ return localStorage.getItem("aym_admin_secret") || ""; }
+function setAdminSecret(v){ localStorage.setItem("aym_admin_secret", v || ""); }
+function getLastSyncAt(){ return localStorage.getItem("aym_last_sync_at") || ""; }
+function setLastSyncAt(iso){ localStorage.setItem("aym_last_sync_at", iso || ""); }
+
+async function adminApiCall(method, body){
+  const secret = getAdminSecret();
+  if (!secret) throw new Error("No Admin sync key set yet — enter it above first.");
+  const url = (method === "GET" && body && body.since) ? ADMIN_API_URL + "?since=" + encodeURIComponent(body.since) : ADMIN_API_URL;
+  const res = await fetch(url, {
+    method,
+    headers: { "Content-Type": "application/json", "x-admin-secret": secret },
+    body: method === "POST" ? JSON.stringify(body || {}) : undefined,
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(json.error || ("Request failed (" + res.status + ")"));
+  return json;
+}
+
+// Maps one row from the shared web database (snake_case) onto this app's own
+// member shape (camelCase) and writes it into this device's local database —
+// with a fresh local id, since Supabase's own id format doesn't need to
+// match this device's. Lands as "pending", same as any other self-registration,
+// so it shows up in the "Pending member registrations" panel above for the
+// Admin to review exactly the same way.
+async function importWebRegistration(r){
+  const dept = departments.find(d => d.name === r.department_name) || departments[0];
+  const id = mintId();
+  const payload = {
+    membershipNo: "", firstName: r.first_name || "", surname: r.surname || "",
+    dateOfBirth: r.date_of_birth || "", baptismalStatus: r.baptismal_status || "Not Yet Baptized",
+    baptismDate: r.baptism_date || "", spiritualGifts: r.spiritual_gifts || [],
+    maritalStatus: r.marital_status || "", leadershipRole: r.leadership_role || "None (Regular Member)",
+    leadershipLevel: r.leadership_level || "", employmentStatus: r.employment_status || "",
+    skillSets: r.skill_sets || [], skillSetOther: r.skill_set_other || "", educationLevel: r.education_level || "",
+    area: r.area || "", street: r.street || "", streetOther: r.street_other || "",
+    residentialAddress: r.residential_address || "", latitude: (r.latitude ?? null), longitude: (r.longitude ?? null),
+    phone: r.phone || "", email: r.email || "", dateJoinedDepartment: r.date_joined_department || "",
+    status: r.status || "active", notes: r.notes || "", departmentId: dept ? dept.id : "",
+    photoAssetId: null, photoUrl: null, registrationStatus: "pending", registeredByUserId: null,
+    updatedAt: nowIso(), updatedBy: currentUserId || null, createdAt: r.submitted_at || nowIso(),
+    webSourceId: r.id,
+  };
+  members.push({ id, ...payload });
+  await writeDoc("members", id, payload, { isNew: true });
+}
+
+let syncBusy = false;
+async function syncNow(){
+  if (syncBusy) return;
+  syncBusy = true;
+  try {
+    const since = getLastSyncAt();
+    const res = await adminApiCall("GET", since ? { since } : {});
+    const rows = res.members || [];
+    // Skip anything already pulled in on an earlier sync (matched by its
+    // Supabase id, kept on the local copy as webSourceId) — since() alone
+    // should already exclude these, this is just a safety net.
+    const already = new Set(members.map(m => m.webSourceId).filter(Boolean));
+    const fresh = rows.filter(r => !already.has(r.id));
+    for (const r of fresh) await importWebRegistration(r);
+    setLastSyncAt(res.server_time || nowIso());
+    toast(fresh.length ? `Synced ${fresh.length} new registration${fresh.length===1?"":"s"}.` : "No new registrations.");
+    render();
+  } catch(e){
+    toast("Sync failed: " + (e && e.message ? e.message : "unknown error"), "err");
+  } finally {
+    syncBusy = false;
+  }
 }
 
 /* ------------------------------ loading data ------------------------------ */
@@ -898,11 +985,54 @@ function nextMembershipNo(deptId){
   return String(max+1).padStart(4,"0");
 }
 
-function closeModal(){ const m = $("#modal-root"); if (m) m.remove(); appState.draft = null; persistState(); }
+function closeModal(){ const m = $("#modal-root"); if (m) m.remove(); }
+
+// The member form's draft outlives the in-memory appState object itself —
+// it's written to this device's own localStorage on every change, so it
+// survives a refresh, the app getting killed in the background by Android,
+// or just closing the form by mistake. Only discardDraftAndClose() below
+// throws it away, and only once the person confirms. See markSaved() and
+// the "Continuing your saved answers" toast in openMemberForm().
+const DRAFT_STORAGE_KEY = "aym_form_draft";
+function saveDraftToStorage(draft){
+  try {
+    // A photo is stored as a base64 data URL in this offline build — too big
+    // to risk blowing this device's localStorage quota and silently losing
+    // every other field in the draft along with it. Everything else is kept.
+    const { photoUrl, ...rest } = draft;
+    localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(rest));
+  } catch(e){}
+}
+function loadDraftFromStorage(){ try { return JSON.parse(localStorage.getItem(DRAFT_STORAGE_KEY) || "null"); } catch(e){ return null; } }
+function clearDraftStorage(){ try { localStorage.removeItem(DRAFT_STORAGE_KEY); } catch(e){} }
+
+function discardDraftAndClose(){
+  if (appState.draft && !confirm("Discard everything typed in this form? This can't be undone.")) return;
+  appState.draft = null;
+  clearDraftStorage();
+  closeModal();
+}
+
+let draftSaveTimer = null;
+function markSaved(){
+  const badge = document.getElementById("draft-save-status");
+  if (!badge) return;
+  badge.textContent = "Saving…";
+  badge.style.color = "var(--text-dim)";
+  clearTimeout(draftSaveTimer);
+  draftSaveTimer = setTimeout(() => {
+    const b = document.getElementById("draft-save-status");
+    if (!b) return;
+    b.textContent = "✓ Saved on this device — safe to close, refresh, or come back later";
+    b.style.color = "var(--ok)";
+  }, 500);
+}
 
 function openMemberForm(memberId, opts={}){
   const existing = memberId ? members.find(m=>m.id===memberId) : null;
-  const draft = appState.draft && appState.draft._for === (memberId||"new")
+  const hadDraft = appState.draft && appState.draft._for === (memberId||"new");
+  const resuming = !!(hadDraft && (appState.draft.firstName || appState.draft.surname || appState.draft.residentialAddress || appState.draft.phone || appState.draft.email));
+  const draft = hadDraft
     ? appState.draft
     : Object.assign({
         _for: memberId || "new",
@@ -929,12 +1059,13 @@ function openMemberForm(memberId, opts={}){
   backdrop.appendChild(modal);
   document.body.appendChild(backdrop);
   renderMemberForm(modal, draft, existing);
+  if (resuming) toast("Continuing your saved answers from before.");
 }
 
 function renderMemberForm(modal, draft, existing){
   modal.innerHTML = "";
   const field = (label, inputEl) => el("div", { class:"field" }, el("label", {}, label), inputEl);
-  const update = (k,v) => { draft[k]=v; persistState(); };
+  const update = (k,v) => { draft[k]=v; persistState(); saveDraftToStorage(draft); markSaved(); };
 
   const deptSel = el("select", { onchange:e=>{
     update("departmentId", e.target.value);
@@ -972,7 +1103,7 @@ function renderMemberForm(modal, draft, existing){
     cb.addEventListener("change", () => {
       const set = new Set(draft.spiritualGifts||[]);
       if (cb.checked) set.add(g); else set.delete(g);
-      draft.spiritualGifts = [...set]; persistState();
+      draft.spiritualGifts = [...set]; persistState(); saveDraftToStorage(draft); markSaved();
     });
     giftsWrap.appendChild(el("label", { class:"chk" }, cb, g));
   });
@@ -988,7 +1119,7 @@ function renderMemberForm(modal, draft, existing){
     cb.addEventListener("change", () => {
       const set = new Set(draft.skillSets||[]);
       if (cb.checked) set.add(s); else set.delete(s);
-      draft.skillSets = [...set]; persistState();
+      draft.skillSets = [...set]; persistState(); saveDraftToStorage(draft); markSaved();
       renderMemberForm(modal, draft, existing);
     });
     skillWrap.appendChild(el("label", { class:"chk" }, cb, s));
@@ -1015,7 +1146,7 @@ function renderMemberForm(modal, draft, existing){
     const reader = new FileReader();
     reader.onload = () => {
       draft.photoAssetId = null; draft.photoUrl = reader.result;
-      persistState();
+      persistState(); saveDraftToStorage(draft); markSaved();
       toast("Photo attached.");
       renderMemberForm(modal, draft, existing);
     };
@@ -1026,6 +1157,7 @@ function renderMemberForm(modal, draft, existing){
   appendSafe(modal,
     el("div", { class:"section-title" }, el("h2", {}, existing ? "Edit member" : (draft._selfReg ? "Register yourself" : "Add member")),
       el("button", { class:"btn btn-ghost btn-sm", onclick: closeModal }, "✕")),
+    el("div", { id:"draft-save-status", class:"muted", style:"margin:-4px 0 10px;color:var(--ok)" }, "✓ Saved on this device — safe to close, refresh, or come back later"),
     draft._selfReg && !existing ? el("div", { class:"muted", style:"margin-bottom:10px" },
       amEditor ? "You're an Admin, so this is approved automatically." : "An Admin will review and approve this before it shows as an active member.") : null,
     el("div", { class:"form-grid" },
@@ -1083,9 +1215,12 @@ function renderMemberForm(modal, draft, existing){
     ),
     el("div", { class:"field field-full", style:"margin-top:10px" }, el("label", {}, "Notes"),
       el("textarea", { rows:2, oninput:e=>update("notes", e.target.value) }, draft.notes||"")),
-    el("div", { style:"display:flex;gap:10px;justify-content:flex-end;margin-top:16px" },
-      el("button", { class:"btn", onclick: closeModal }, "Cancel"),
-      el("button", { class:"btn btn-accent", onclick: () => saveMemberForm(draft, existing) }, existing ? "Save changes" : (draft._selfReg ? "Submit registration" : "Add member")),
+    el("div", { style:"display:flex;gap:10px;justify-content:space-between;align-items:center;margin-top:16px;flex-wrap:wrap" },
+      el("button", { class:"btn btn-ghost btn-sm", style:"color:var(--text-dim)", onclick: discardDraftAndClose }, "Start over"),
+      el("div", { style:"display:flex;gap:10px" },
+        el("button", { class:"btn", onclick: closeModal }, "Cancel"),
+        el("button", { class:"btn btn-accent", onclick: () => saveMemberForm(draft, existing) }, existing ? "Save changes" : (draft._selfReg ? "Submit registration" : "Add member")),
+      ),
     )
   );
 }
@@ -1133,6 +1268,7 @@ async function saveMemberForm(draft, existing){
   saveLocalCache();
 
   await writeDoc("members", id, payload, { isNew: !existing });
+  appState.draft = null; clearDraftStorage();
   toast(existing ? "Member updated." : "Member added.");
   closeModal();
   render();
@@ -1323,6 +1459,7 @@ function viewSettings(){
     "Everything here lives only on this device. To bring other people's registrations in, have them export their record (from their own device's My Registration page) and Import the CSV below."
   ));
 
+  if (amEditor) content.appendChild(syncPanel());
   if (amEditor) content.appendChild(pendingRegistrationsPanel());
 
   content.appendChild(listEditor("Spiritual gifts", "spiritualGifts", config.spiritualGifts||[]));
@@ -1331,6 +1468,28 @@ function viewSettings(){
   content.appendChild(listEditor("Marital status options", "maritalStatuses", config.maritalStatuses||[]));
   content.appendChild(listEditor("Skill sets / trades", "skillSets", config.skillSets||[]));
   return content;
+}
+
+function syncPanel(){
+  const box = el("div", { class:"card", style:"margin-top:16px" });
+  const secretInput = el("input", { type:"text", placeholder:"Admin sync key", value: getAdminSecret(), style:"max-width:260px" });
+  const syncStatus = el("div", { class:"muted", style:"margin:8px 0" },
+    getLastSyncAt() ? `Last synced ${fmtDate(getLastSyncAt())}.` : "Never synced yet.");
+  const syncBtn = el("button", { class:"btn btn-accent btn-sm", onclick: async ()=>{
+    setAdminSecret(secretInput.value.trim());
+    syncBtn.disabled = true; syncBtn.textContent = "Syncing…";
+    await syncNow();
+    syncStatus.textContent = getLastSyncAt() ? `Last synced ${fmtDate(getLastSyncAt())}.` : "Never synced yet.";
+    syncBtn.disabled = false; syncBtn.textContent = "Sync now";
+  }}, "Sync now");
+  box.append(
+    el("h2", {}, "Sync with the web registration link"),
+    el("div", { class:"muted" },
+      "Pulls in registrations people submitted through the church's public web link, straight into this device as pending — review them in the panel below, same as any other self-registration. Needs a moment of internet; everything else about this app still works fully offline. The key below is set once in Supabase and entered here — it's never stored in the app itself."),
+    el("div", { style:"display:flex;gap:8px;margin:10px 0;flex-wrap:wrap;align-items:center" }, secretInput, syncBtn),
+    syncStatus
+  );
+  return box;
 }
 
 function pendingRegistrationsPanel(){
@@ -2075,6 +2234,8 @@ async function boot(){
     storageOk = false;
     toast("This browser couldn't open local storage — changes may not be saved.", "err");
   }
+  const savedDraft = loadDraftFromStorage();
+  if (savedDraft && savedDraft._for) appState.draft = savedDraft;
   render();
   if (appState.draft && appState.draft._for){
     setTimeout(() => {
