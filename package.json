@@ -1,0 +1,17 @@
+{
+  "name": "aym-member-registry",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AYM Member Registry — Gerehu SDA Church (offline Android app, embedded SQLite database)",
+  "scripts": {
+    "sync": "cap sync android"
+  },
+  "dependencies": {
+    "@capacitor-community/sqlite": "^7.0.3",
+    "@capacitor/android": "^7.6.11",
+    "@capacitor/cli": "^7.6.11",
+    "@capacitor/core": "^7.6.11",
+    "@capacitor/filesystem": "^7.1.4",
+    "@capacitor/share": "^7.0.2"
+  }
+}
